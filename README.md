@@ -875,6 +875,12 @@ pool fingerprints and a verifiable completion manifest. See
 and proposed offline Aristotle pilot commands. These are ranked passages, not
 packed generation contexts; no real assembly retrieval pilot was run locally.
 
+For separate, offline training-gold mention analysis across raw source, the full
+query-local pool and retrieved passages, see
+[evidence coverage diagnostics](docs/rag_evidence_coverage.md). These diagnostics
+use a versioned V3 schema with bounded-context and excerpt-consistency validation.
+They do not alter retrieval and are not official scores or verified semantic support.
+
 ## Current status
 
 The project scaffold, dataset inspector, official evaluation adapter, zero-shot

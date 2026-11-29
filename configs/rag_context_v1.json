@@ -1,0 +1,52 @@
+{
+  "schema_version": "rag-context-config-v1",
+  "prompt_version": "lm-kbc-2026-standard-rag-v1",
+  "packing_policy": "shared-ranked-prefix-v1",
+  "preprocessing_policy": "wikipedia-preprocessing-v2",
+  "chunk_words": 200,
+  "overlap_words": 40,
+  "top_k": 5,
+  "k1": 1.2,
+  "b": 0.75,
+  "context_limit": 4096,
+  "max_new_tokens": 512,
+  "max_input_tokens": 3584,
+  "models": [
+    {
+      "model": "Qwen/Qwen3.5-9B",
+      "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+      "tokenizer_revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+      "backend": "native-jinja",
+      "thinking": "disabled",
+      "dtype": "bfloat16",
+      "quantization": "none"
+    },
+    {
+      "model": "mistralai/Ministral-3-14B-Instruct-2512",
+      "revision": "29439f81c2be264d8d393273f99e7db9c0961120",
+      "tokenizer_revision": "29439f81c2be264d8d393273f99e7db9c0961120",
+      "backend": "mistral-common",
+      "thinking": "default",
+      "dtype": "bfloat16",
+      "quantization": "fp8-dequantize"
+    },
+    {
+      "model": "ibm-granite/granite-4.1-8b",
+      "revision": "1504002f650e656a0a3789d99574df12e3e94ed0",
+      "tokenizer_revision": "1504002f650e656a0a3789d99574df12e3e94ed0",
+      "backend": "native-jinja",
+      "thinking": "default",
+      "dtype": "bfloat16",
+      "quantization": "none"
+    },
+    {
+      "model": "google/gemma-4-31B-it",
+      "revision": "842da3794eaa0b77d5f08bae87a17459d91ff475",
+      "tokenizer_revision": "842da3794eaa0b77d5f08bae87a17459d91ff475",
+      "backend": "native-jinja",
+      "thinking": "disabled",
+      "dtype": "bfloat16",
+      "quantization": "nf4"
+    }
+  ]
+}

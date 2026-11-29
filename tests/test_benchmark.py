@@ -19,6 +19,81 @@ from llm_kbc.prediction_io import load_predictions
 SHA = "a" * 40
 
 
+@pytest.mark.parametrize("shots", [0, 1, 3, 5])
+def test_shared_serializer_preserves_baseline_messages_counts_hashes_and_defaults(data, cpu_runtime, shots):
+    directory, dataset = data
+    config = bm.RunConfig("synthetic/model", SHA, shots, context_limit=4096)
+    prepared = bm.prepare(dataset, directory, config)
+    messages = [json.loads(json.dumps(p["messages"])) for p in prepared["prompts"]]
+    _, native = bm._tokenizer_preflight(config, prepared["prompts"], None)
+    assert [p["messages"] for p in prepared["prompts"]] == messages
+    for row in prepared["prompts"]:
+        assert row["input_tokens"] == 20
+        assert row["input_ids_sha256"] == hashlib.sha256(json.dumps(list(range(20))).encode()).hexdigest()
+        assert row["rendered_chat"] == "\n".join(m["content"] for m in row["messages"])
+    assert native["chat_template_configuration"] == {"tokenize": True, "truncation": False, "add_generation_prompt": True}
+    for kind in ("config", "tokenizer"):
+        assert cpu_runtime[kind][1] == {"revision": SHA, "trust_remote_code": False, "cache_dir": None}
+    assert zero_shot.parse_response('[104.40, "x"]') == ["104.40", "x"]
+    with pytest.raises(zero_shot.InferenceError):
+        zero_shot.parse_response("24522\u27e9")
+
+
+def test_cache_only_preflight_is_explicit_opt_in(data, cpu_runtime):
+    directory, dataset = data
+    config = bm.RunConfig("synthetic/model", SHA, 0, context_limit=4096)
+    prompts = bm.prepare(dataset, directory, config)["prompts"]
+    bm._tokenizer_preflight(config, prompts, None, local_files_only=True)
+    for kind in ("config", "tokenizer"):
+        assert cpu_runtime[kind][1] == {"revision": SHA, "trust_remote_code": False,
+            "cache_dir": None, "local_files_only": True}
+
+
+@pytest.mark.parametrize("modern", [False, True])
+def test_mistral_cache_only_tokens_contract_does_not_require_rendering(cpu_runtime, monkeypatch, tmp_path, modern):
+    fake = sys.modules["transformers"]
+    setattr(fake, "Mistral3For" "ConditionalGeneration", SimpleNamespace())
+    fake.FineGrainedFP8Config = SimpleNamespace()
+    config_calls, download_calls, native_calls = [], [], []
+    def model_config(*args, **kwargs):
+        config_calls.append(kwargs)
+        return SimpleNamespace(_commit_hash=SHA, model_type="mistral3", quantization_config=FP8_CONFIG,
+            get_text_config=lambda: SimpleNamespace(model_type="ministral3", max_position_embeddings=262144))
+    fake.AutoConfig.from_pretrained = model_config
+    tekken = tmp_path / "tekken.json"
+    tekken.write_bytes(b"synthetic")
+    def download(*args, **kwargs):
+        download_calls.append(kwargs)
+        return str(tekken)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(hf_hub_download=download))
+    class Native:
+        model_max_length = 10**30
+        @classmethod
+        def from_pretrained(cls, path, **kwargs):
+            assert kwargs == {"local_files_only": True}
+            return cls()
+        def apply_chat_template(self, messages, *, tokenize=True, truncation=False, return_dict=False):
+            assert tokenize and not truncation and not return_dict
+            native_calls.append(messages)
+            return [1, 9, 2]
+    if modern:
+        legacy = Native.apply_chat_template
+        def modern_apply(self, messages, *, add_generation_prompt=False, **kwargs):
+            assert add_generation_prompt
+            return legacy(self, messages, **kwargs)
+        Native.apply_chat_template = modern_apply
+    fake.MistralCommonBackend = Native
+    config = bm.RunConfig(bm.MINISTRAL, SHA, 0, dtype="bfloat16", quantization="fp8-dequantize", context_limit=4096)
+    messages = [{"role": "system", "content": "Exact instructions"}, {"role": "user", "content": "Exact user content"}]
+    rows = [{"messages": messages, "SubjectEntity": "Synthetic", "Relation": "hasArea"}]
+    _, metadata = bm._tokenizer_preflight(config, rows, None, local_files_only=True, native_tokens_only=True)
+    assert native_calls == [messages] and rows[0]["rendered_chat"] is None
+    assert rows[0]["input_tokens"] == 3
+    assert rows[0]["input_ids_sha256"] == hashlib.sha256(json.dumps([1, 9, 2]).encode()).hexdigest()
+    assert all(c["local_files_only"] for c in config_calls + download_calls)
+    assert metadata["chat_backend"] == "mistral-common"
+
+
 def write_jsonl(path, rows):
     path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
 

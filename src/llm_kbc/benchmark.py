@@ -181,12 +181,39 @@ def _chat_hash(messages) -> str:
     return hashlib.sha256(json.dumps(messages, sort_keys=True, ensure_ascii=True).encode("utf-8")).hexdigest()
 
 
-def _tokenizer_preflight(config: RunConfig, prompts: list, cache_dir: Path | None):
+def _serialize_chat(tokenizer, messages, chat_configuration, *, native_tokens_only=False):
+    """Use native serialization once, without a tokenize-after-render round trip.
+
+    The opt-in Mistral contract consumes structured messages directly; its native
+    backend need not expose a faithful string rendering. Existing callers retain
+    the rendered-content preservation check by default.
+    """
+    settings = {key: value for key, value in chat_configuration.items()
+        if key not in ("tokenize", "truncation")}
+    try:
+        rendered = None
+        if not native_tokens_only:
+            rendered = tokenizer.apply_chat_template(messages, tokenize=False, **settings)
+            if not isinstance(rendered, str) or any(m["content"] not in rendered for m in messages):
+                raise Error("Template omitted or changed message content (including the system instruction)")
+        tokens = tokenizer.apply_chat_template(messages, tokenize=True, truncation=False,
+            return_dict=False, **settings)
+    except Exception as error:
+        raise Error(f"Native chat template cannot represent the unchanged messages: {error}") from error
+    if not isinstance(tokens, list) or not tokens or any(type(token) is not int for token in tokens):
+        raise Error("Tokenizer must return nonempty flat token IDs")
+    return tokens, rendered
+
+
+def _tokenizer_preflight(config: RunConfig, prompts: list, cache_dir: Path | None, *,
+                         local_files_only=False, native_tokens_only=False):
     """Native templates only. Reject unsupported roles/context rather than rewriting prompts."""
     import transformers
     from transformers import AutoConfig, AutoTokenizer
 
     kwargs = {"revision": config.revision, "trust_remote_code": False, "cache_dir": cache_dir}
+    if local_files_only:
+        kwargs["local_files_only"] = True
     if config.model in TARGETS:
         _loading_class(transformers, TARGETS[config.model][0])  # Before an unknown AutoConfig or weights download.
     model_config = AutoConfig.from_pretrained(config.model, **kwargs)
@@ -218,7 +245,8 @@ def _tokenizer_preflight(config: RunConfig, prompts: list, cache_dir: Path | Non
             raise Error("This Mistral tokenizer has no enable_thinking switch; use --thinking default")
         from huggingface_hub import hf_hub_download
 
-        tokenizer_file = Path(hf_hub_download(config.model, "tekken.json", revision=config.revision, cache_dir=cache_dir))
+        tokenizer_file = Path(hf_hub_download(config.model, "tekken.json", revision=config.revision,
+            cache_dir=cache_dir, **({"local_files_only": True} if local_files_only else {})))
         native = getattr(transformers, "MistralCommonBackend", None) or getattr(transformers, "MistralCommonTokenizer", None)
         if native is None:
             raise Error("Install the documented mistral-common tokenizer dependencies")
@@ -246,19 +274,8 @@ def _tokenizer_preflight(config: RunConfig, prompts: list, cache_dir: Path | Non
     limit = min(limits)
     counts = []
     for row in prompts:
-        try:
-            rendered = tokenizer.apply_chat_template(
-                row["messages"], tokenize=False, **chat_kwargs,
-            )
-            if not isinstance(rendered, str) or any(message["content"] not in rendered for message in row["messages"]):
-                raise Error("Template omitted or changed message content (including the system instruction)")
-            tokens = tokenizer.apply_chat_template(
-                row["messages"], tokenize=True, truncation=False, return_dict=False, **chat_kwargs,
-            )
-        except Exception as error:
-            raise Error(f"Native chat template cannot represent the unchanged messages: {error}") from error
-        if not isinstance(tokens, list) or not tokens or any(type(token) is not int for token in tokens):
-            raise Error("Tokenizer must return nonempty flat token IDs")
+        tokens, rendered = _serialize_chat(tokenizer, row["messages"], chat_kwargs,
+            native_tokens_only=native_tokens_only and model_type == "mistral3")
         if len(tokens) + config.max_new_tokens > limit:
             raise Error(f"Context overflow for {row['SubjectEntity']!r}, {row['Relation']}")
         row["input_tokens"] = len(tokens)

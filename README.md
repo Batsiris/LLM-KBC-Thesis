@@ -907,6 +907,17 @@ the implemented inference pipelines.
 
 ## Layout
 
+Shared Standard RAG context preparation is available through
+`python -m llm_kbc.rag_context --help`. It validates V2-preprocessed query-specific
+BM25 artifacts and freezes one ranked evidence prefix fitting all four pinned
+native tokenizer profiles (4096 context, 512 reserved generation tokens).
+It is cache-only and CPU-only: no weights or RAG generation are implemented here.
+See [packing policy, artifacts, verification and proposed Aristotle pilot](docs/rag_context.md)
+and [the explicit four-model configuration](configs/rag_context_v1.json).
+Historical Gemma thinking remains unverified; the new disabled-thinking profile
+is provisional until archived runtime metadata is inspected. Existing baseline
+prompts and inference defaults remain unchanged.
+
 - `src/llm_kbc/`: inspector, prediction parser, zero-shot inference, and evaluation interface/CLI.
 - `src/llm_kbc/few_shot.py`: training-only demonstration selection and prompt preparation.
 - `src/llm_kbc/few_shot_inference.py`: fixed few-shot inference CLI and reproducibility manifest.

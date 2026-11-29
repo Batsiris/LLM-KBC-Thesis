@@ -683,7 +683,8 @@ def _witness(w, stage, alias, row, cutoff, documents, passages, ranks, excerpts)
             corpus._string(heading, "heading", "witness")
         config = w["configuration"]
         _keys(config, ("version", "parser", "chunk_words", "overlap_words"), "passage configuration")
-        expected = rag_retrieval.assembly.preprocessing._configuration(config["chunk_words"], config["overlap_words"])
+        expected = rag_retrieval.assembly.preprocessing._configuration(config["chunk_words"], config["overlap_words"],
+            preprocessing_version=config["version"])
         _same(config, expected, "passage configuration")
         _require(w["word_end"] - w["word_start"] <= config["chunk_words"]
             and w["word_start"] % (config["chunk_words"] - config["overlap_words"]) == 0, "Invalid passage chunk window")

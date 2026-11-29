@@ -205,3 +205,172 @@ conventions are only a limited allowlist, not multilingual template support.
 Historical revision time and retrieval time retain their RAG-02 meaning and do
 not prove a statement's factual validity. Source text and instructions remain
 untrusted data; no source instructions are executed.
+
+## Opt-in table-aware V2 (RAG-04.5.5)
+
+The descriptions above remain the **default V1** contract. Select
+`--preprocessing-version wikipedia-preprocessing-v2` explicitly for the new
+source-only policy. The same keyword, `preprocessing_version=...`, is accepted by
+`clean_sections`, `make_passages`, `preprocess_corpus` and corpus assembly. Unknown
+versions fail. There is no mutable global policy switch or new dependency.
+
+V2 uses the same parser, snapshot validation, section boundaries, 200-word windows
+and 40-word overlap. It does not render MediaWiki or consult subjects, relations,
+gold labels, live templates or evaluation results. Passage schema
+`evidence-passages-v1` is unchanged; `configuration.version` and the manifest's
+`preprocessing_version` identify the extraction policy. Source revision IDs,
+original text hashes, licenses and attribution retain their existing meanings.
+
+### Bounded table rules
+
+- Parse direct rows/cells and captions in source order. Support headerless tables,
+  unique leading header paths, standard `th scope="row"`/`scope="col"`, and literal
+  row/column spans. Header paths join explicit parent labels with ` / `.
+- Require canonical positive integer spans, at most **128 logical columns** and
+  **100,000 occupied grid positions**. Validate all spans and expansion cost before
+  allocating occupancy. Spans cannot extend beyond the table's actual rows.
+- Reject duplicate attributes, zero/negative/nonliteral/oversized spans, overlaps,
+  ragged rows, unresolved headers, headers spanning into the body, unsupported
+  `headers=` references and `rowgroup`/`colgroup` scope semantics. No missing cell
+  or header is guessed. Nested tables and unsupported/malformed geometry retain
+  an unprocessed-table marker and complete raw diagnostics.
+- A full-width body `th` with no explicit scope and no row span becomes a group
+  heading until the next group. Ambiguous group geometry is rejected. Ordinary
+  leading body row headers remain cells, not global column definitions.
+- A spanning source cell remains one cell. Later rows reference its original
+  coordinates and explicitly mark shared context. Empty source cells are `[empty]`;
+  nonempty source content removed by noise rules is `[omitted content]`.
+- Serialize each row with `Table row: ... . End table row.` so boundaries survive
+  whitespace collapse. Include column labels and applicable group headings; joint
+  values say `Shared cell across columns [...]`. Headerless shared values say
+  `Shared cell across unnamed columns`, without adding numeric coordinates to the
+  searchable text. Long rows can still cross fixed windows.
+
+For example, one `Year` cell spanning two rows produces:
+
+```text
+Table row: Year: 2001; Recipient: Ada Example. End table row.
+Table row: Year: 2001 [shared source cell]; Recipient: Bora Example. End table row.
+```
+
+A successful table event has `action="linearized"` and a `structure` containing
+logical column count, header-band size, ordered header paths and body/group rows.
+Cells record original zero-based row/column, spans, kind/scope, text, applicable
+headers, shared status and source-empty status. These extraction decisions are
+authoritative for interpreting the generated layout; never reparse delimiters in
+untrusted cell strings as structural instructions. They are not semantic fact
+verification. Existing readers bind diagnostics by hashes; they do not implement
+an independent MediaWiki renderer or prove authenticity against rewritten bundles.
+Source blocks remain enclosing top-level nodes, not exact cell/cleaned spans.
+
+### Templates and noise
+
+V2 accepts only two nonempty `sortname` components: both positional or both
+explicit `1=`/`2=` (explicit order may differ). Mixed assignments, duplicate keys,
+additional options/arguments, unresolved nested templates, media/category links
+and unsupported inline nodes are rejected. Plain text, link display text, entities
+and attribute-free supported inline formatting are retained. Only the supplied
+name components are joined; sorting/link metadata is never used as a name.
+
+The existing `convert`/`cvt` grammar is unchanged. Source number spelling and
+recognized source unit remain exact, including decimal precision. Ranges,
+conversion targets, compound quantities and other unsupported forms stay marked.
+
+Cell-local unsupported templates do not discard otherwise interpretable cells.
+References, citations, comments, categories and media-link filenames do not become
+factual cell text. V2 also omits standalone recognized media filenames in cells,
+explicit hidden/sort-key wrappers, and table classes `navbox`, `navbox-inner`,
+`vertical-navbox`, `sidebar`, with diagnostics. Hidden rows/cells cause geometry
+fallback rather than guessing visible layout. Styling is not serialized.
+Malformed table fragments are diagnostic markers, not promoted raw evidence.
+Insertion/deletion qualifiers and literal link display text remain supported.
+
+This is a bounded lexical policy, not comprehensive HTML/CSS/template handling.
+Unrecognized noise can remain; bare media fields in legacy infoboxes and generic
+malformed non-table text recovery are not redesigned. Do not infer semantic
+support from a recovered name or matching number.
+
+### Controlled offline Aristotle comparison (proposed, not executed)
+
+Use the same archived discovery, historical revisions, queries and raw caches for
+both policies. The commands below create a separate store per policy, import
+**raw articles only**, and leave the archived assembly/store untouched. Confirm
+the supplied paths and free scratch space first. Use the existing environment;
+no new packages or network access are required.
+
+```sh
+cd "$HOME/LLM-KBC-Thesis"
+PY=/scratch/m/mbatsir/llm-kbc/venv-benchmark-modern/bin/python
+BASE=/scratch/m/mbatsir/llm-kbc
+OLD="$BASE/corpus-v2-audit-naA8TP/cold"
+CACHE="$BASE/corpus-v2-audit-naA8TP/revision_cache"
+DISCOVERY="$BASE/discovery_pilot_v2_5_audit_01/discovery_5.jsonl"
+DCACHE="$HOME/LLM-KBC-Thesis/data/evidence/discovery_pilot_v1/cache"
+RUN=$(mktemp -d "$BASE/preprocessing-v1-v2-XXXXXX")
+printf '%s\n' "$RUN"  # Preserve this directory and all logs on any failure.
+git rev-parse HEAD > "$RUN/source-commit.txt"
+git diff --binary > "$RUN/source.diff"
+sha256sum src/llm_kbc/{wikipedia_preprocess,rag_corpus_assembly,bm25_retrieval,rag_evidence_coverage}.py > "$RUN/code.sha256"
+
+for POLICY in wikipedia-preprocessing-v1 wikipedia-preprocessing-v2; do
+  mkdir "$RUN/$POLICY"
+  for PASS in cold warm replay; do
+    /usr/bin/time -v -o "$RUN/$POLICY/$PASS.time.txt" \
+      "$PY" -B -m llm_kbc.rag_corpus_assembly \
+      --discovery "$DISCOVERY" --discovery-cache-dir "$DCACHE" \
+      --revision-cache-dir "$CACHE" --store-dir "$RUN/$POLICY/articles" \
+      --reuse-snapshot "$OLD/corpus.jsonl" - "$CACHE" \
+      --output-dir "$RUN/$POLICY/$PASS" --offline-only \
+      --preprocessing-version "$POLICY" --chunk-words 200 --overlap-words 40 || exit 1
+  done
+  for FILE in "$RUN/$POLICY/warm/"*; do
+    cmp "$FILE" "$RUN/$POLICY/replay/$(basename "$FILE")" || exit 1
+  done
+  /usr/bin/time -v -o "$RUN/$POLICY/retrieval.time.txt" \
+    "$PY" -B -m llm_kbc.rag_retrieval \
+    --assembly "$RUN/$POLICY/warm" --discovery "$DISCOVERY" \
+    --discovery-cache-dir "$DCACHE" --store-dir "$RUN/$POLICY/articles" \
+    --revision-cache-dir "$CACHE" --output "$RUN/$POLICY/retrieval.jsonl" --top-k 5 || exit 1
+  for PASS in first replay; do
+    /usr/bin/time -v -o "$RUN/$POLICY/diagnostics-$PASS.time.txt" \
+      "$PY" -B -m llm_kbc.rag_evidence_coverage \
+      --train data/lm_kbc_2026/train.jsonl \
+      --expected-train-sha256 ad37cd30d1ff4b9f1ef2579b25e64093b202c40da11e8c412e13386f1e5d332e \
+      --retrieval "$RUN/$POLICY/retrieval.jsonl" --assembly "$RUN/$POLICY/warm" \
+      --discovery "$DISCOVERY" --discovery-cache-dir "$DCACHE" \
+      --store-dir "$RUN/$POLICY/articles" --revision-cache-dir "$CACHE" \
+      --output-dir "$RUN/$POLICY/diagnostics-$PASS" || exit 1
+  done
+  for FILE in queries.jsonl summary.json report.md manifest.json; do
+    cmp "$RUN/$POLICY/diagnostics-first/$FILE" "$RUN/$POLICY/diagnostics-replay/$FILE" || exit 1
+  done
+  du -sh "$RUN/$POLICY"
+done
+for FILE in query_articles.jsonl articles.jsonl corpus.jsonl; do
+  cmp "$RUN/wikipedia-preprocessing-v1/warm/$FILE" "$RUN/wikipedia-preprocessing-v2/warm/$FILE" || exit 1
+done
+```
+
+Run this as a reviewed script/subshell, not by pasting `exit` commands into an
+interactive login shell. The `cold` versus `warm` assembly manifests legitimately
+differ in reuse counters; compare **warm versus replay**, including their manifests.
+Original V1 manifests require their original implementation revision for exact
+byte replay; current-code V1 is an additional controlled reference.
+
+Do **not** use the V1-specific diagnostic `--verify-pilot` on V2: it pins the old
+retrieval hash and 2,430 passage count. Keep those assertions unchanged. Independently
+verify both new manifests' 18 ordered identities/82 documents against the archived
+inputs, exact per-document revision/content fingerprints, and the same 297 objects,
+3,762 aliases and five empty-gold queries. Collection-report fingerprints may
+change because they also reference derived passage artifacts.
+
+Load both diagnostics with `load_diagnostics()`, compare `summary.json` overall
+and per-relation metrics and join `queries.jsonl` by exact identity for per-query
+changes. Raw mention results should remain unchanged. Inspect retained tables,
+qualifiers, false associations, unsupported events, passage counts/bytes and noise,
+not just mention gains. The conservative numeric matcher remains unchanged;
+physical quantity presence and eligible mention coverage can differ. BM25's N,
+document frequencies and length statistics may change; its scoring policy does not.
+Record GNU time peak RSS/runtime and artifact disk sizes, then archive gold-bearing
+diagnostics separately outside temporary scratch. This inspected training pilot
+is development evidence, not held-out retrieval or RAVEC superiority evidence.

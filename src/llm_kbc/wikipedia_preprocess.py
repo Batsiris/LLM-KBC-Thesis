@@ -17,6 +17,8 @@ from . import wikipedia_collect as acquisition
 
 
 VERSION = "wikipedia-preprocessing-v1"
+VERSION_V2 = "wikipedia-preprocessing-v2"
+SUPPORTED_VERSIONS = (VERSION, VERSION_V2)
 PARSER_VERSION = "0.7.2"
 _OMIT_TEMPLATES = {
     "short description", "about", "other uses", "hatnote group", "pp-move", "pp-sock",
@@ -300,13 +302,268 @@ class _Cleaner:
         return self.unknown("syntax", node, "unresolved argument/other syntax")
 
 
-def clean_sections(source):
+class _CleanerV2(_Cleaner):
+    """Bounded source-layout extraction, never template expansion or rendering."""
+
+    MAX_COLUMNS = 128
+    MAX_POSITIONS = 100_000
+    NAVIGATION = {"navbox", "navbox-inner", "vertical-navbox", "sidebar"}
+
+    def __init__(self, parser, source):
+        super().__init__(parser, source)
+        self.in_cell = False
+
+    def _attributes(self, node):
+        result = {}
+        for attribute in node.attributes:
+            name = str(attribute.name).strip().casefold()
+            if name in result:
+                raise PreprocessingError("duplicate structural/HTML attributes")
+            result[name] = str(attribute.value).strip() if attribute.value is not None else ""
+        return result
+
+    @staticmethod
+    def _hidden(attributes):
+        return ("hidden" in attributes or "sortkey" in attributes.get("class", "").casefold().split()
+            or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\s*(?:!important\s*)?(?:;|$)",
+                         attributes.get("style", ""), re.I) is not None)
+
+    def node(self, node):
+        if isinstance(node, self.parser.nodes.Text) and any(marker in str(node) for marker in ("{|", "|}")):
+            return self.unknown("table", node, "unparsed table markup")
+        if isinstance(node, self.parser.nodes.Tag):
+            try:
+                attributes = self._attributes(node)
+            except PreprocessingError as error:
+                return self.unknown("table" if str(node.tag).casefold() == "table" else "tag", node, str(error))
+            if self._hidden(attributes):
+                self.log("hidden_markup", str(node), "omitted", "explicit hidden/sort-key markup")
+                return " "
+        if self.in_cell and isinstance(node, self.parser.nodes.Text):
+            text = str(node)
+            if re.fullmatch(r"\s*(?:[^\s|<>]+|(?:File|Image):[^\n|<>]+)\.(?:jpe?g|png|gif|svg|webp|tiff?|ogg|ogv)\s*", text, re.I):
+                self.log("media_filename", text, "omitted", "standalone media filename in table cell")
+                return " "
+            if any(marker in text for marker in ("{{", "}}", "[[", "]]", "{|", "|}", "<ref", "<!--")):
+                return self.unknown("syntax", node, "unparsed table-cell markup")
+        return super().node(node)
+
+    def template(self, node):
+        name = " ".join(str(node.name).replace("_", " ").strip().casefold().split())
+        if name != "sortname":
+            return super().template(node)
+        params = list(node.params)
+        names = [str(p.name).strip() for p in params]
+        if (len(params) != 2 or set(names) != {"1", "2"}
+                or len({p.showkey for p in params}) != 1):
+            return self.unknown("template", node, "sortname requires two unambiguous positional or explicit components")
+        allowed_tags = {"b", "i", "em", "strong", "span", "small", "big", "u", "abbr", "sup", "sub", "del", "s", "strike", "ins"}
+        for parameter in params:
+            for child in parameter.value.filter(recursive=True):
+                if isinstance(child, self.parser.nodes.Wikilink):
+                    if str(child.title).strip().casefold().startswith(("file:", "image:", "category:")):
+                        return self.unknown("template", node, "unsupported sortname inline content")
+                elif isinstance(child, self.parser.nodes.Tag):
+                    if str(child.tag).casefold() not in allowed_tags or child.attributes:
+                        return self.unknown("template", node, "unsupported sortname inline formatting")
+                elif not isinstance(child, (self.parser.nodes.Text, self.parser.nodes.HTMLEntity)):
+                    return self.unknown("template", node, "unresolved sortname inline content")
+        values = {str(p.name).strip(): self.code(p.value).strip() for p in params}
+        if not all(values.values()):
+            return self.unknown("template", node, "empty sortname component")
+        self.log("source_name", str(node), "explicit_components_only", "no sorting/link metadata or transclusion")
+        return values["1"] + " " + values["2"]
+
+    def table(self, node):
+        try:
+            return self._table(node)
+        except PreprocessingError as error:
+            return self.unknown("table", node, str(error))
+
+    def _table(self, node):
+        attributes = self._attributes(node)
+        if self.NAVIGATION.intersection(attributes.get("class", "").casefold().split()):
+            self.log("navigation_table", str(node), "omitted", "recognized navigation class")
+            return " "
+        if str(node).count("{|") > 1 or any(str(t.tag).casefold() == "table" for t in node.contents.filter_tags()):
+            raise PreprocessingError("nested tables are unsupported")
+        rows, pending, captions = [], [], []
+        for child in node.contents.nodes:
+            if isinstance(child, self.parser.nodes.Text) and not str(child).strip():
+                continue
+            if not isinstance(child, self.parser.nodes.Tag):
+                raise PreprocessingError("unsupported table-level content")
+            tag = str(child.tag).casefold()
+            if tag in {"th", "td"}:
+                if str(child).lstrip().startswith("|+"):
+                    caption_attributes = self._attributes(child)
+                    if self._hidden(caption_attributes):
+                        self.log("hidden_markup", str(child), "omitted", "hidden table caption")
+                    else:
+                        caption = str(child.contents)
+                        # With caption attributes the parser already removed '+'.
+                        captions.append(caption if "+" in caption_attributes else caption.lstrip()[1:])
+                else:
+                    pending.append(child)
+            elif tag == "tr":
+                if pending:
+                    rows.append(pending)
+                    pending = []
+                if self._hidden(self._attributes(child)):
+                    raise PreprocessingError("hidden row: geometry not rendered")
+                cells = []
+                for cell in child.contents.nodes:
+                    if isinstance(cell, self.parser.nodes.Text) and not str(cell).strip():
+                        continue
+                    if not isinstance(cell, self.parser.nodes.Tag) or str(cell.tag).casefold() not in {"th", "td"}:
+                        raise PreprocessingError("unsupported row structure")
+                    cells.append(cell)
+                # Even an empty physical row consumes a rowspan position.
+                rows.append(cells)
+            else:
+                raise PreprocessingError("unsupported table element")
+        if pending:
+            rows.append(pending)
+        if not rows or len(rows) > self.MAX_POSITIONS:
+            raise PreprocessingError("empty table or grid limit exceeded")
+        # Validate all spans and the total expansion cost before allocating occupancy.
+        specifications, positions = [], 0
+        for r, row in enumerate(rows):
+            specs = []
+            for cell in row:
+                attrs = self._attributes(cell)
+                if self._hidden(attrs) or "headers" in attrs:
+                    raise PreprocessingError("hidden cell or unsupported explicit header references")
+                scope = attrs.get("scope", "").casefold()
+                if scope not in {"", "row", "col"} or scope and str(cell.tag).casefold() != "th":
+                    raise PreprocessingError("unsupported cell scope")
+                spans = []
+                for field, maximum in (("rowspan", len(rows) - r), ("colspan", self.MAX_COLUMNS)):
+                    value = attrs.get(field, "1")
+                    if not re.fullmatch(r"[1-9][0-9]*", value) or len(value) > 6 or int(value) > maximum:
+                        raise PreprocessingError("invalid, oversized or dangling " + field)
+                    spans.append(int(value))
+                rs, cs = spans
+                positions += rs * cs
+                if positions > self.MAX_POSITIONS:
+                    raise PreprocessingError("occupied grid limit exceeded")
+                specs.append(dict(node=cell, row=r, rowspan=rs, colspan=cs, scope=scope, kind=str(cell.tag).casefold()))
+            specifications.append(specs)
+        grid = [dict() for _ in rows]
+        for r, row in enumerate(specifications):
+            column = 0
+            for cell in row:
+                while column in grid[r]:
+                    column += 1
+                if column + cell["colspan"] > self.MAX_COLUMNS:
+                    raise PreprocessingError("logical column limit exceeded")
+                cell["column"] = column
+                for rr in range(r, r + cell["rowspan"]):
+                    for cc in range(column, column + cell["colspan"]):
+                        if cc in grid[rr]:
+                            raise PreprocessingError("overlapping spanning cells")
+                        grid[rr][cc] = cell
+                column += cell["colspan"]
+        if any(not row for row in grid):
+            raise PreprocessingError("unoccupied physical row")
+        width = max(max(row) + 1 for row in grid)
+        if any(set(row) != set(range(width)) for row in grid):
+            raise PreprocessingError("ragged or missing cells")
+        header_count = 0
+        for r, row in enumerate(specifications):
+            # Continuation-only rows inherit their actual occupied header cells.
+            if not all(c["kind"] == "th" and c["scope"] != "row" for c in grid[r].values()):
+                break
+            if header_count and len(row) == 1 and row[0]["colspan"] == width and row[0]["scope"] != "col":
+                break
+            header_count += 1
+        if header_count == len(rows):
+            raise PreprocessingError("table has no body rows")
+        for r in range(header_count):
+            if any(c["row"] + c["rowspan"] > header_count for c in specifications[r]):
+                raise PreprocessingError("column header spans into table body")
+        old = self.in_cell
+        self.in_cell = True
+        try:
+            for row in specifications:
+                for cell in row:
+                    cell["text"] = self.code(cell["node"].contents).strip()
+                    cell["empty_source"] = not str(cell["node"].contents).strip()
+        finally:
+            self.in_cell = old
+        labels = []
+        for col in range(width):
+            path, previous = [], None
+            for r in range(header_count):
+                cell = grid[r][col]
+                if cell is not previous:
+                    if "[UNPROCESSED" in cell["text"]:
+                        raise PreprocessingError("unresolved column header")
+                    path.append(cell["text"])
+                previous = cell
+            if path and any(not value for value in path):
+                # An explicit row-header column may have an empty corner header;
+                # retain a neutral row-header label, never invent its semantics.
+                if (any(path) or not all(grid[r][col]["kind"] == "th" and grid[r][col]["scope"] == "row"
+                        and grid[r][col]["colspan"] == 1 for r in range(header_count, len(rows)))):
+                    raise PreprocessingError("unresolved column header")
+            labels.append(" / ".join(path) if any(path) else "")
+        named_labels = [label for label in labels if label]
+        if header_count and len(set(named_labels)) != len(named_labels):
+            raise PreprocessingError("ambiguous column header paths")
+        output = ["Table caption: " + self.code(self.parser.parse(c, skip_style_tags=True)).strip() + "." for c in captions]
+        structure, group = [], None
+        for r in range(header_count, len(rows)):
+            original = specifications[r]
+            if len(original) == 1 and original[0]["kind"] == "th" and original[0]["colspan"] == width:
+                cell = original[0]
+                if cell["rowspan"] != 1 or len({id(c) for c in grid[r].values()}) != 1 or cell["scope"]:
+                    raise PreprocessingError("ambiguous full-width group heading")
+                group = cell["text"]
+                if not group or "[UNPROCESSED" in group:
+                    raise PreprocessingError("unresolved group heading")
+                structure.append(dict(row=r, group_heading=group))
+                continue
+            row_cells, values, seen, data_started = [], [], set(), False
+            for col in range(width):
+                cell = grid[r][col]
+                identity = (cell["row"], cell["column"])
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                if cell["kind"] == "th":
+                    if data_started or cell["scope"] not in {"", "row"}:
+                        raise PreprocessingError("ambiguous body header association")
+                else:
+                    data_started = True
+                value = cell["text"] or ("[empty]" if cell["empty_source"] else "[omitted content]")
+                shared = cell["row"] != r
+                names = labels[col:col + cell["colspan"]] if header_count else []
+                prefix = (("Shared cell across columns [" + " | ".join(names) + "]: " if names else "Shared cell across unnamed columns: ")
+                    if cell["colspan"] > 1 else (names[0] + ": " if names and names[0]
+                        else "Row header: " if cell["kind"] == "th" else "Cell: "))
+                row_cells.append(dict(origin_row=cell["row"], origin_column=col, rowspan=cell["rowspan"],
+                    colspan=cell["colspan"], kind=cell["kind"], scope=cell["scope"], shared=shared,
+                    empty_source=cell["empty_source"], text=cell["text"], headers=names))
+                output_value = prefix + value + (" [shared source cell]" if shared else "")
+                values.append(output_value)
+            output.append("Table row: " + ("Group heading: " + group + "; " if group is not None else "")
+                + "; ".join(values) + ". End table row.")
+            structure.append(dict(row=r, group_heading=group, cells=row_cells))
+        self.log("table", str(node), "linearized", "bounded source grid; not rendered or semantically resolved")
+        self.events[-1]["structure"] = {"columns": width, "header_rows": header_count,
+            "column_headers": labels, "rows": structure}
+        return "\n" + "\n".join(output) + "\n"
+
+
+def clean_sections(source, *, preprocessing_version=VERSION):
     """Return sections and loss diagnostics, with enclosing raw-source blocks."""
+    _configuration(200, 40, preprocessing_version=preprocessing_version)
     parser = _parser()
     parsed = parser.parse(source, skip_style_tags=True)
     if str(parsed) != source:
         raise PreprocessingError("Parser did not preserve source round-trip")
-    cleaner = _Cleaner(parser, source)
+    cleaner = (_Cleaner if preprocessing_version == VERSION else _CleanerV2)(parser, source)
     sections, stack, offset = [], [], 0
     section = {"section_path": [], "heading_level": 0, "heading_span": None, "parts": []}
     sections.append(section)
@@ -330,17 +587,19 @@ def clean_sections(source):
     return sections, cleaner.events
 
 
-def _configuration(chunk_words, overlap_words):
+def _configuration(chunk_words, overlap_words, *, preprocessing_version=VERSION):
+    if not isinstance(preprocessing_version, str) or preprocessing_version not in SUPPORTED_VERSIONS:
+        raise PreprocessingError("Unsupported preprocessing policy")
     if (type(chunk_words) is not int or type(overlap_words) is not int or chunk_words < 1
             or not 0 <= overlap_words < chunk_words):
         raise PreprocessingError("Require chunk_words > 0 and 0 <= overlap_words < chunk_words")
-    return {"version": VERSION, "parser": PARSER_VERSION, "chunk_words": chunk_words, "overlap_words": overlap_words}
+    return {"version": preprocessing_version, "parser": PARSER_VERSION, "chunk_words": chunk_words, "overlap_words": overlap_words}
 
 
-def make_passages(document, metadata, *, chunk_words=200, overlap_words=40):
+def make_passages(document, metadata, *, chunk_words=200, overlap_words=40, preprocessing_version=VERSION):
     """Fixed whitespace-word windows; no window crosses a section boundary."""
-    config = _configuration(chunk_words, overlap_words)
-    sections, events = clean_sections(document.text)
+    config = _configuration(chunk_words, overlap_words, preprocessing_version=preprocessing_version)
+    sections, events = clean_sections(document.text, preprocessing_version=preprocessing_version)
     passages = []
     for section_index, section in enumerate(sections):
         words = list(re.finditer(r"\S+", section["text"]))
@@ -371,8 +630,8 @@ def make_passages(document, metadata, *, chunk_words=200, overlap_words=40):
 
 
 def preprocess_corpus(*, corpus_path, output_path, manifest_path=None, collection_path=None,
-                      cache_dir=None, chunk_words=200, overlap_words=40):
-    _configuration(chunk_words, overlap_words)
+                       cache_dir=None, chunk_words=200, overlap_words=40, preprocessing_version=VERSION):
+    _configuration(chunk_words, overlap_words, preprocessing_version=preprocessing_version)
     _parser()
     output = Path(output_path)
     targets = [output, Path(str(output) + ".diagnostics.jsonl"), Path(str(output) + ".manifest.json")]
@@ -385,7 +644,8 @@ def preprocess_corpus(*, corpus_path, output_path, manifest_path=None, collectio
     documents, metadata, fingerprints = load_snapshot(corpus_path, manifest_path, collection_path, cache_dir)
     passages, diagnostics = [], []
     for document in documents:
-        rows, diagnostic = make_passages(document, metadata[document.doc_id], chunk_words=chunk_words, overlap_words=overlap_words)
+        rows, diagnostic = make_passages(document, metadata[document.doc_id], chunk_words=chunk_words,
+            overlap_words=overlap_words, preprocessing_version=preprocessing_version)
         passages.extend(rows)
         diagnostics.append(diagnostic)
     data = b"".join(corpus._json_bytes(row) for row in passages)
@@ -393,7 +653,7 @@ def preprocess_corpus(*, corpus_path, output_path, manifest_path=None, collectio
     # Verify ordinary concurrent changes, including supplied caches, before publication.
     if load_snapshot(corpus_path, manifest_path, collection_path, cache_dir)[2] != fingerprints:
         raise PreprocessingError("Input snapshot changed during preprocessing")
-    manifest = {"schema_version": "evidence-passages-v1", "status": "complete", "preprocessing_version": VERSION,
+    manifest = {"schema_version": "evidence-passages-v1", "status": "complete", "preprocessing_version": preprocessing_version,
                 "document_count": len(documents), "passage_count": len(passages), "inputs": fingerprints,
                 "configuration": {"chunk_words": chunk_words, "overlap_words": overlap_words,
                                   "word_definition": "Unicode non-whitespace runs", "section_local": True},
@@ -420,11 +680,13 @@ def main(argv=None):
     parser.add_argument("--cache-dir", type=Path, help="Optional read-only verification of referenced API caches")
     parser.add_argument("--chunk-words", type=int, default=200)
     parser.add_argument("--overlap-words", type=int, default=40)
+    parser.add_argument("--preprocessing-version", choices=SUPPORTED_VERSIONS, default=VERSION)
     args = parser.parse_args(argv)
     try:
         result = preprocess_corpus(corpus_path=args.corpus, output_path=args.output, manifest_path=args.manifest,
                                    collection_path=args.collection, cache_dir=args.cache_dir,
-                                   chunk_words=args.chunk_words, overlap_words=args.overlap_words)
+                                    chunk_words=args.chunk_words, overlap_words=args.overlap_words,
+                                    preprocessing_version=args.preprocessing_version)
     except (PreprocessingError, corpus.CorpusError, acquisition.CollectionError, OSError, UnicodeError) as error:
         parser.exit(2, f"Offline preprocessing failed: {error}\n")
     print(f"Documents: {result['document_count']}; passages: {result['passage_count']}; unprocessed events: {result['unprocessed_events']}")

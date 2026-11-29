@@ -13,10 +13,136 @@ from llm_kbc import wikipedia_collect as collection
 from llm_kbc import wikipedia_discovery as discovery
 from llm_kbc import wikipedia_discovery_v2 as discovery_v2
 from llm_kbc import wikipedia_preprocess as preprocessing
+from llm_kbc import rag_evidence_coverage as coverage
+from llm_kbc import rag_retrieval as retrieval
 
 
 CUTOFF = "2026-07-01T00:00:00Z"
 UA = "SyntheticAssembly/1.0 (https://example.org/contact)"
+
+
+@pytest.mark.parametrize("policy", preprocessing.SUPPORTED_VERSIONS)
+@pytest.mark.parametrize("discovery_version", ["v1", "v2"])
+def test_preprocessing_policies_end_to_end_replay(environment, policy, discovery_version):
+    env = environment
+    if discovery_version == "v1":
+        discovered = env["discover"]("v1", ("Alpha",))
+    else:
+        inputs = write(env["root"] / "identities.jsonl", [{"SubjectEntity":"Alpha", "Relation":"hasArea"}])
+        discovered = env["root"] / "discovery.jsonl"
+        discovery_v2.discover(identities_path=inputs, output_path=discovered, cache_dir=env["discovery_cache"],
+            input_format="lm-kbc-2026", allow_network=True, user_agent=UA)
+    env["seed"]((1,))
+    source = 'Alpha total area.\n== Data ==\n{|\n! Period !! Area\n|-\n| rowspan="2" | Earlier\n| {{convert|123456.70|km2}}\n|-\n| 123456.70\n|}'
+    change_cached_pages(env, lambda p:p['revisions'][0]['slots']['main'].update(content=source), page_ids=(1,))
+    args = arguments(env, discovered)
+    before = {p:p.read_bytes() for folder in (env['revision_cache'], env['discovery_cache']) for p in folder.iterdir()}
+    first = assembly.assemble(**args, preprocessing_version=policy)
+    assert first['preprocessing_policy'] == policy
+    options = {k:v for k,v in args.items() if k != 'output_dir'}
+    options['assembly_dir'] = args['output_dir']
+    frozen = {p:p.read_bytes() for p in args['store_dir'].rglob('*') if p.is_file()}
+    rows, loaded = assembly.load_assembly(args['output_dir'], **{k:v for k,v in options.items() if k != 'assembly_dir'})
+    assert loaded == first and all(row['configuration']['version'] == policy for row in rows)
+    calls = len(env['calls'])
+    warm_args = dict(args, output_dir=env['root']/'warm')
+    replay_args = dict(args, output_dir=env['root']/'warm_replay')
+    warm = assembly.assemble(**warm_args, preprocessing_version=policy)
+    assert warm['reused_collected_articles'] == warm['reused_preprocessed_articles'] == 1
+    assert assembly.assemble(**replay_args, preprocessing_version=policy) == warm
+    for name in (*assembly.OUTPUT_FILES, 'manifest.json'):
+        assert (warm_args['output_dir']/name).read_bytes() == (replay_args['output_dir']/name).read_bytes()
+    assert len(env['calls']) == calls and all(p.read_bytes() == data for p,data in frozen.items())
+    path = env['root']/'retrieval.jsonl'
+    retrieval.retrieve(**options, output_path=path)
+    retrieval.load_retrieval(path, **options)
+    (env['root']/'training').mkdir()
+    train = write(env['root']/'training'/'train.jsonl', [dict(SubjectEntity='Alpha',Relation='hasArea',ObjectEntities=[['123456.70']])])
+    diagnostic_args = dict(options, train_path=train, expected_train_sha256=corpus._sha256(train.read_bytes()), retrieval_path=path)
+    output = env['root']/'diagnostics'
+    coverage.diagnose(**diagnostic_args, output_dir=output)
+    diagnostic_rows, manifest = coverage.load_diagnostics(output)
+    assert manifest['schema_version'] == 'rag-evidence-coverage-v3'
+    if policy == preprocessing.VERSION_V2:
+        observations = diagnostic_rows[0]['objects'][0]['views']['primary']['stages']['processed']['witnesses']
+        assert observations and all(w['configuration']['version'] == policy for w in observations)
+    coverage.diagnose(**diagnostic_args, output_dir=env['root']/'diagnostics_replay')
+    for name in (*coverage.FILES, 'manifest.json'):
+        assert (output/name).read_bytes() == (env['root']/'diagnostics_replay'/name).read_bytes()
+    assert all(p.read_bytes() == data for p,data in before.items())
+    with pytest.raises(ValueError): assembly.assemble(**args, preprocessing_version=policy)
+    # Changing only the claimed policy (and its output hash) cannot reclassify a store.
+    data = json.loads((args['output_dir']/'manifest.json').read_bytes())
+    data['preprocessing_policy'] = preprocessing.VERSION_V2 if policy == preprocessing.VERSION else preprocessing.VERSION
+    (args['output_dir']/'manifest.json').write_bytes(corpus._json_bytes(data))
+    with pytest.raises((ValueError,OSError)):
+        assembly.load_assembly(args['output_dir'], **{k:v for k,v in options.items() if k != 'assembly_dir'})
+
+
+def test_v2_store_isolation_and_incompatible_import_regeneration(environment):
+    env = environment
+    args = arguments(env, env['discover']('v1', ('Alpha',)))
+    env['seed']((1,))
+    first = assembly.assemble(**args)
+    config = first['configuration']
+    _, directory, raw, old_path = assembly._store_paths(args['store_dir'], 1, config)
+    _, new_directory, new_raw, new_path = assembly._store_paths(args['store_dir'], 1, config, preprocessing.VERSION_V2)
+    assert directory == new_directory and raw == new_raw and old_path != new_path
+    before = {p:p.read_bytes() for p in directory.iterdir()}
+    second_args = dict(args, output_dir=env['root']/'second')
+    with pytest.raises(ValueError, match='Imported passage policy mismatch'):
+        assembly.assemble(**second_args, preprocessing_version=preprocessing.VERSION_V2,
+            reuse_snapshots=[(raw,old_path,env['revision_cache'])])
+    assert not second_args['output_dir'].exists()
+    second = assembly.assemble(**second_args, preprocessing_version=preprocessing.VERSION_V2,
+        reuse_snapshots=[(raw,'-',env['revision_cache'])])
+    assert second['newly_collected_articles'] == 0 and second['newly_preprocessed_articles'] == 1
+    assert second['reused_collected_articles'] == 1
+    assert all(p.read_bytes() == data for p,data in before.items())
+    assert new_path.exists()
+    # A valid V1 artifact copied into a V2 slot is rejected, not accepted by presence.
+    for suffix in ('','.manifest.json','.diagnostics.jsonl'):
+        Path(str(new_path)+suffix).write_bytes(Path(str(old_path)+suffix).read_bytes())
+    with pytest.raises(ValueError, match='policy'):
+        assembly.load_assembly(second_args['output_dir'], discovery_path=args['discovery_path'],
+            discovery_cache_dir=args['discovery_cache_dir'], store_dir=args['store_dir'], revision_cache_dir=env['revision_cache'])
+
+
+@pytest.mark.parametrize('policy', ['unknown', None, True, []])
+def test_unknown_assembly_preprocessing_policy_fails_before_publication(environment, policy):
+    args = arguments(environment)
+    with pytest.raises(ValueError, match='policy'):
+        assembly.assemble(**args, preprocessing_version=policy)
+    assert not args['output_dir'].exists()
+
+
+@pytest.mark.parametrize('discovery_version', ['v1', 'v2'])
+def test_v2_empty_row_audit_reproduction_publishes_only_explicit_fallback(environment, discovery_version):
+    env = environment
+    source = '{|\n! A !! B\n|-\n| rowspan="2" | x\n| b\n|-\n|-\n| z\n|}'
+    args = arguments(env, env['discover'](discovery_version, ('Alpha',)))
+    env['seed']((1,))
+    change_cached_pages(env, lambda page: page['revisions'][0]['slots']['main'].update(content=source), page_ids=(1,))
+    original = {p: p.read_bytes() for folder in (env['revision_cache'], env['discovery_cache']) for p in folder.iterdir()}
+    result = assembly.assemble(**args, preprocessing_version=preprocessing.VERSION_V2)
+    options = {key: value for key, value in args.items() if key != 'output_dir'}
+    rows, loaded = assembly.load_assembly(args['output_dir'], **options)
+    assert loaded == result and result['status'] == 'complete' and result['passage_count'] == 1
+    assert [row['text'] for row in rows] == ['[UNPROCESSED table]']
+    assert all(row['configuration']['version'] == preprocessing.VERSION_V2 for row in rows)
+    diagnostics = [json.loads(line) for line in
+        (args['output_dir'] / 'passages.jsonl.diagnostics.jsonl').read_bytes().splitlines()]
+    assert len(diagnostics) == 1 and diagnostics[0]['unprocessed_events'] == 1
+    assert diagnostics[0]['events'] == [{
+        'kind': 'table', 'action': 'unprocessed', 'reason': 'ragged or missing cells',
+        'raw_wikitext': source, 'raw_sha256': corpus._sha256(source.encode('utf-8')),
+        'source_block': dict(start=0, end=len(source), start_line=1, end_line=source.count('\n') + 1),
+    }]
+    for name in ('warm', 'replay'):
+        assembly.assemble(**dict(args, output_dir=env['root'] / name), preprocessing_version=preprocessing.VERSION_V2)
+    for name in (*assembly.OUTPUT_FILES, 'manifest.json'):
+        assert (env['root'] / 'warm' / name).read_bytes() == (env['root'] / 'replay' / name).read_bytes()
+    assert all(p.read_bytes() == data for p, data in original.items())
 
 
 def write(path, rows):

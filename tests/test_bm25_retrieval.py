@@ -97,6 +97,28 @@ def rewrite_passages(artifacts, mutate):
     manifest_path.write_bytes(corpus._json_bytes(manifest))
 
 
+@pytest.mark.parametrize('version', [prep.VERSION_V2, 'unknown', [], None])
+def test_passage_policy_claim_cannot_override_record_configuration(artifacts, version):
+    path = artifacts['passages_path']
+    manifest_path = path.with_name(path.name+'.manifest.json')
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest['preprocessing_version'] = version
+    manifest_path.write_bytes(corpus._json_bytes(manifest))
+    with pytest.raises(ValueError):
+        retrieval.load_passages(path, artifacts['corpus_path'])
+
+
+def test_rehashed_mixed_preprocessing_policies_rejected(artifacts):
+    def mutate(rows):
+        row = rows[0]
+        row['configuration']['version'] = prep.VERSION_V2
+        identity = {k:row[k] for k in ('doc_id','section_index','word_start','word_end','content_sha256','configuration')}
+        row['passage_id'] = 'passage-'+corpus._sha256(corpus._json_bytes(identity))
+    rewrite_passages(artifacts, mutate)
+    with pytest.raises(ValueError, match='configuration'):
+        retrieval.load_passages(artifacts['passages_path'], artifacts['corpus_path'])
+
+
 @pytest.fixture
 def cached_artifacts(artifacts):
     """Original unverified preprocessing plus fully valid, offline API caches."""

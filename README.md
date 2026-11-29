@@ -881,6 +881,11 @@ query-local pool and retrieved passages, see
 use a versioned V3 schema with bounded-context and excerpt-consistency validation.
 They do not alter retrieval and are not official scores or verified semantic support.
 
+An explicit, offline `wikipedia-preprocessing-v2` option adds bounded table
+geometry and narrow `sortname` extraction; V1 remains the default. See
+[table-aware preprocessing and the proposed controlled comparison](docs/wikipedia_preprocessing.md#opt-in-table-aware-v2-rag-0455).
+This does not change BM25 scoring, fixed 200/40 chunking or coverage matching.
+
 ## Current status
 
 The project scaffold, dataset inspector, official evaluation adapter, zero-shot

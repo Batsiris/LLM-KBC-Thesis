@@ -64,11 +64,11 @@ def _configuration(manifest, cutoff, revalidate_cutoff, chunk_words, overlap_wor
             "chunk_words": chunk_words, "overlap_words": overlap_words}
 
 
-def _store_paths(store, page_id, config):
+def _store_paths(store, page_id, config, preprocessing_version=preprocessing.VERSION):
     key = corpus._sha256(corpus._json_bytes({"page_id": page_id, "cutoff": config["cutoff"],
         "language": "en", "collector_policy": collection.POLICY_VERSION}))
     pp_key = corpus._sha256(corpus._json_bytes(preprocessing._configuration(
-        config["chunk_words"], config["overlap_words"])))
+        config["chunk_words"], config["overlap_words"], preprocessing_version=preprocessing_version)))
     directory = store / key
     # Short locator avoids Windows path limits. Full configuration and content
     # fingerprints are verified on every read; a locator collision fails closed.
@@ -96,17 +96,19 @@ def _snapshot(path, cache, cutoff, *, allow_duplicate_content=False):
     return documents, metadata, fingerprints
 
 
-def _passages(path, source, cache, config=None, *, allow_duplicate_content=False):
+def _passages(path, source, cache, config=None, *, allow_duplicate_content=False, preprocessing_version=None):
     rows, manifest, _, fingerprints = validation.load_passages(path, source, cache_dir=cache,
         allow_duplicate_content=allow_duplicate_content)
     if config is not None and (manifest["configuration"]["chunk_words"] != config["chunk_words"]
             or manifest["configuration"]["overlap_words"] != config["overlap_words"]):
         raise AssemblyError("Preprocessing configuration mismatch")
+    if preprocessing_version is not None and manifest["preprocessing_version"] != preprocessing_version:
+        raise AssemblyError("Preprocessing policy mismatch")
     diagnostics = validation._rows(corpus._input_bytes(Path(str(path) + ".diagnostics.jsonl")), "Diagnostics")
     return rows, diagnostics, fingerprints
 
 
-def _imports(snapshots, config):
+def _imports(snapshots, config, preprocessing_version=preprocessing.VERSION):
     """Explicit archive triples: (corpus, passages or None/'-', original cache)."""
     result = {}
     for source, passages, cache in snapshots:
@@ -120,6 +122,8 @@ def _imports(snapshots, config):
             rows, diagnostics, pp_inputs = _passages(Path(passages), source, cache, allow_duplicate_content=assembled)
             pp_manifest = collection._json_object(corpus._input_bytes(Path(str(passages) + ".manifest.json")), "Reuse passage manifest")
             provenance.update(passage_inputs=pp_inputs, preprocessing_code_sha256=pp_manifest["code_sha256"])
+            if pp_manifest["preprocessing_version"] != preprocessing_version:
+                raise AssemblyError("Imported passage policy mismatch; use '-' to reuse raw articles only")
             if any(pp_manifest["configuration"][k] != config[k] for k in ("chunk_words", "overlap_words")):
                 rows, diagnostics = None, None  # Valid archive; generate the requested new configuration.
         for document in documents:
@@ -170,11 +174,12 @@ def _write_snapshot(directory, documents, metadata, cutoff, source_fingerprints,
     corpus._publish(Path(str(path) + ".collection.json"), corpus._json_bytes(report))
 
 
-def _passage_manifest(documents, metadata, inputs, config, rows, diagnostics, writer_hash):
+def _passage_manifest(documents, metadata, inputs, config, rows, diagnostics, writer_hash,
+                      preprocessing_version=preprocessing.VERSION):
     data = b"".join(corpus._json_bytes(row) for row in rows)
     diagnostic_data = b"".join(corpus._json_bytes(row) for row in diagnostics)
     return {"schema_version": "evidence-passages-v1", "status": "complete",
-        "preprocessing_version": preprocessing.VERSION, "mwparserfromhell": preprocessing.PARSER_VERSION,
+        "preprocessing_version": preprocessing_version, "mwparserfromhell": preprocessing.PARSER_VERSION,
         "artifact_role": "assembled_index_of_verified_passages", "assembly_policy": VERSION,
         "code_sha256": writer_hash,
         "configuration": {"chunk_words": config["chunk_words"], "overlap_words": config["overlap_words"],
@@ -187,12 +192,13 @@ def _passage_manifest(documents, metadata, inputs, config, rows, diagnostics, wr
             "content_sha256": d.content_sha256} for d in documents]}
 
 
-def _write_passages(path, source, cache, config, rows, diagnostics, *, assembled=False):
+def _write_passages(path, source, cache, config, rows, diagnostics, *, assembled=False,
+                    preprocessing_version=preprocessing.VERSION):
     """Compose validated per-document outputs; never rerun the cleaner here."""
     documents, metadata, inputs = preprocessing.load_snapshot(source, cache_dir=cache,
         allow_duplicate_content=assembled)
     manifest = _passage_manifest(documents, metadata, inputs, config, rows, diagnostics,
-        corpus._sha256(Path(__file__).read_bytes()))
+        corpus._sha256(Path(__file__).read_bytes()), preprocessing_version)
     corpus._publish(path, b"".join(corpus._json_bytes(row) for row in rows))
     corpus._publish(Path(str(path) + ".diagnostics.jsonl"), b"".join(corpus._json_bytes(row) for row in diagnostics))
     corpus._publish(Path(str(path) + ".manifest.json"), corpus._json_bytes(manifest))
@@ -216,9 +222,9 @@ def _stored_snapshot(source, cache, page_id, config):
     return document, record
 
 
-def _article(source, passages, cache, page_id, config):
+def _article(source, passages, cache, page_id, config, preprocessing_version=preprocessing.VERSION):
     document, record = _stored_snapshot(source, cache, page_id, config)
-    rows, diagnostics, _ = _passages(passages, source, cache, config)
+    rows, diagnostics, _ = _passages(passages, source, cache, config, preprocessing_version=preprocessing_version)
     paths = {"requests.jsonl": source.parent / "requests.jsonl",
              **{p.name: p for p in (source, Path(str(source) + ".manifest.json"), Path(str(source) + ".collection.json"),
                   passages, Path(str(passages) + ".manifest.json"), Path(str(passages) + ".diagnostics.jsonl"))}}
@@ -316,8 +322,8 @@ def _terminal_entry(source, cache, page_id, config, key, action):
             source.parent / "requests.jsonl", Path(str(source) + ".collection.json"), outcome_path)})}
 
 
-def _ensure_article(store, cache, page_id, config, imports, options):
-    key, directory, source, passages = _store_paths(store, page_id, config)
+def _ensure_article(store, cache, page_id, config, imports, options, preprocessing_version=preprocessing.VERSION):
+    key, directory, source, passages = _store_paths(store, page_id, config, preprocessing_version)
     collection_action, preprocessing_action = "reused", "reused"
     imported = imports.get(page_id)
     if directory.is_symlink():
@@ -367,12 +373,12 @@ def _ensure_article(store, cache, page_id, config, imports, options):
         if not all(p.is_file() for p in pp_files):
             raise AssemblyError("Incomplete stored preprocessing artifacts")
     elif imported is not None and imported[4] is not None:
-        _write_passages(passages, source, cache, config, imported[4], [imported[5]])
+        _write_passages(passages, source, cache, config, imported[4], [imported[5]], preprocessing_version=preprocessing_version)
     else:
         preprocessing.preprocess_corpus(corpus_path=source, output_path=passages, cache_dir=cache,
-            chunk_words=config["chunk_words"], overlap_words=config["overlap_words"])
+            chunk_words=config["chunk_words"], overlap_words=config["overlap_words"], preprocessing_version=preprocessing_version)
         preprocessing_action = "new"
-    bundle = _article(source, passages, cache, page_id, config)
+    bundle = _article(source, passages, cache, page_id, config, preprocessing_version)
     return bundle, _entry(page_id, key, passages, bundle, collection_action, preprocessing_action)
 
 
@@ -395,7 +401,8 @@ def _availability(records, entries):
     return result
 
 
-def _manifest(output, discovery_manifest, discovery_inputs, config, entries, allow_network, implementations, availability):
+def _manifest(output, discovery_manifest, discovery_inputs, config, entries, allow_network, implementations, availability,
+              preprocessing_version=preprocessing.VERSION):
     collected = [e for e in entries if e["outcome"] in ("usable", "zero_passages")]
     return {"schema_version": VERSION, "status": "complete", "configuration": config,
         "outcome_policy": OUTCOME_POLICY, "duplicate_content_policy": corpus.ASSEMBLY_DUPLICATE_POLICY,
@@ -420,14 +427,15 @@ def _manifest(output, discovery_manifest, discovery_inputs, config, entries, all
         "reused_preprocessed_articles": sum(e["preprocessing_action"] == "reused" for e in entries),
         "newly_preprocessed_articles": sum(e["preprocessing_action"] == "new" for e in entries),
         "allow_network": allow_network, "collector_policy": collection.POLICY_VERSION,
-        "preprocessing_policy": preprocessing.VERSION, "parser_version": preprocessing.PARSER_VERSION,
+        "preprocessing_policy": preprocessing_version, "parser_version": preprocessing.PARSER_VERSION,
         "articles": entries, "outputs": _fingerprints({name: output / name for name in OUTPUT_FILES}),
         "implementation_sha256": implementations}
 
 
 def assemble(*, discovery_path, discovery_cache_dir, output_dir, cutoff=None, store_dir=None,
              revision_cache_dir=None, reuse_snapshots=(), chunk_words=200, overlap_words=40,
-             revalidate_cutoff=False, allow_network=False, user_agent=None, request_delay=1.0):
+              revalidate_cutoff=False, allow_network=False, user_agent=None, request_delay=1.0,
+              preprocessing_version=preprocessing.VERSION):
     """Build a fresh assembly; reuse immutable per-article slots and explicit archives."""
     output = Path(output_dir)
     store = Path(store_dir) if store_dir is not None else output.parent / "wikipedia_articles"
@@ -441,7 +449,8 @@ def assemble(*, discovery_path, discovery_cache_dir, output_dir, cutoff=None, st
         raise AssemblyError("Output parent directory must exist")
     records, inventory, discovery_manifest, discovery_inputs = _discovery(discovery_path, discovery_cache_dir)
     config = _configuration(discovery_manifest, cutoff, revalidate_cutoff, chunk_words, overlap_words)
-    imports = _imports(reuse_snapshots, config)
+    preprocessing._configuration(chunk_words, overlap_words, preprocessing_version=preprocessing_version)
+    imports = _imports(reuse_snapshots, config, preprocessing_version)
     output.mkdir()
     entries, bundles = [], []
     current_page = None
@@ -450,7 +459,7 @@ def assemble(*, discovery_path, discovery_cache_dir, output_dir, cutoff=None, st
         cache.mkdir(parents=True, exist_ok=True)
         for article in inventory:
             current_page = article["page_id"]
-            bundle, entry = _ensure_article(store, cache, current_page, config, imports, options)
+            bundle, entry = _ensure_article(store, cache, current_page, config, imports, options, preprocessing_version)
             if bundle is not None:
                 bundles.append(bundle)
             entries.append(entry)
@@ -463,21 +472,23 @@ def assemble(*, discovery_path, discovery_cache_dir, output_dir, cutoff=None, st
         _write_snapshot(output, documents, {b[0].doc_id: b[1] for b in bundles}, config["cutoff"],
                         [e["artifacts"] for e in entries], assembled=True)
         _write_passages(output / "passages.jsonl", output / "corpus.jsonl", cache, config,
-            [r for d in documents for r in by_id[d.doc_id][2]], [by_id[d.doc_id][3] for d in documents], assembled=True)
+            [r for d in documents for r in by_id[d.doc_id][2]], [by_id[d.doc_id][3] for d in documents], assembled=True,
+            preprocessing_version=preprocessing_version)
         # Validate the composed standard artifact and all referenced store files again.
         validation.load_passages(output / "passages.jsonl", output / "corpus.jsonl", cache_dir=cache, allow_duplicate_content=True)
         if _discovery(discovery_path, discovery_cache_dir)[3] != discovery_inputs:
             raise AssemblyError("Discovery changed during assembly")
         for entry in entries:
-            key, directory, source, passages = _store_paths(store, entry["page_id"], config)
+            key, directory, source, passages = _store_paths(store, entry["page_id"], config, preprocessing_version)
             if entry["outcome"] in ("unavailable", "excluded"):
                 expected = _terminal_entry(source, cache, entry["page_id"], config, key, entry["collection_action"])
             else:
-                checked = _article(source, passages, cache, entry["page_id"], config)
+                checked = _article(source, passages, cache, entry["page_id"], config, preprocessing_version)
                 expected = _entry(entry["page_id"], key, passages, checked, entry["collection_action"], entry["preprocessing_action"])
             if expected != entry:
                 raise AssemblyError("Stored article changed during assembly")
-        manifest = _manifest(output, discovery_manifest, discovery_inputs, config, entries, allow_network, _code_hashes(), availability)
+        manifest = _manifest(output, discovery_manifest, discovery_inputs, config, entries, allow_network, _code_hashes(), availability,
+            preprocessing_version)
         corpus._publish(output / "manifest.json", corpus._json_bytes(manifest))
         return manifest
     except (ValueError, OSError, KeyboardInterrupt) as error:
@@ -507,6 +518,8 @@ def load_assembly(output_dir, *, discovery_path, discovery_cache_dir, store_dir=
         raise AssemblyError("Invalid assembly configuration")
     if corpus._json_bytes(config) != corpus._json_bytes(_configuration(original, **config)):
         raise AssemblyError("Assembly configuration must record the explicit resolved cutoff")
+    preprocessing_version = manifest.get("preprocessing_policy")
+    preprocessing._configuration(config["chunk_words"], config["overlap_words"], preprocessing_version=preprocessing_version)
     entries = manifest.get("articles")
     if not isinstance(entries, list) or len(entries) != len(inventory):
         raise AssemblyError("Assembly article coverage mismatch")
@@ -515,7 +528,7 @@ def load_assembly(output_dir, *, discovery_path, discovery_cache_dir, store_dir=
         if (not isinstance(entry, dict) or entry.get("collection_action") not in ("new", "reused")
                 or entry.get("preprocessing_action") not in ("new", "reused", "not_applicable")):
             raise AssemblyError("Invalid article action/provenance")
-        key, directory, source, passages = _store_paths(store, article["page_id"], config)
+        key, directory, source, passages = _store_paths(store, article["page_id"], config, preprocessing_version)
         if directory.is_symlink():
             raise AssemblyError("Article-store slots must not be symlinked directories")
         if entry.get("outcome") in ("unavailable", "excluded"):
@@ -523,7 +536,7 @@ def load_assembly(output_dir, *, discovery_path, discovery_cache_dir, store_dir=
         else:
             if entry["preprocessing_action"] == "not_applicable":
                 raise AssemblyError("Collected article must record preprocessing")
-            bundle = _article(source, passages, cache, article["page_id"], config)
+            bundle = _article(source, passages, cache, article["page_id"], config, preprocessing_version)
             expected = _entry(article["page_id"], key, passages, bundle, entry["collection_action"], entry["preprocessing_action"])
             bundles.append(bundle)
         if corpus._json_bytes(entry) != corpus._json_bytes(expected):
@@ -546,7 +559,7 @@ def load_assembly(output_dir, *, discovery_path, discovery_cache_dir, store_dir=
     documents, metadata, source_inputs = preprocessing.load_snapshot(output / "corpus.jsonl", cache_dir=cache,
         allow_duplicate_content=True)
     expected_passages = _passage_manifest(documents, metadata, source_inputs, config,
-        [r for b in ordered for r in b[2]], [b[3] for b in ordered], implementations[Path(__file__).name])
+        [r for b in ordered for r in b[2]], [b[3] for b in ordered], implementations[Path(__file__).name], preprocessing_version)
     if corpus._input_bytes(output / "passages.jsonl.manifest.json") != corpus._json_bytes(expected_passages):
         raise AssemblyError("Assembled passage manifest semantics/writer mismatch")
     availability = _availability(records, entries)
@@ -559,7 +572,8 @@ def load_assembly(output_dir, *, discovery_path, discovery_cache_dir, store_dir=
         ("passages.jsonl.diagnostics.jsonl", b"".join(corpus._json_bytes(b[3]) for b in ordered))):
         if corpus._input_bytes(output / filename) != expected:
             raise AssemblyError(f"Assembly content/association mismatch: {filename}")
-    if data != corpus._json_bytes(_manifest(output, original, inputs, config, entries, manifest["allow_network"], implementations, availability)):
+    if data != corpus._json_bytes(_manifest(output, original, inputs, config, entries, manifest["allow_network"], implementations, availability,
+            preprocessing_version)):
         raise AssemblyError("Incomplete, incompatible or fingerprint-mismatched assembly")
     return rows, manifest
 
@@ -576,6 +590,7 @@ def main(argv=None):
     parser.add_argument("--reuse-snapshot", action="append", nargs=3, default=[], metavar=("CORPUS", "PASSAGES_OR_DASH", "CACHE"))
     parser.add_argument("--chunk-words", type=int, default=200)
     parser.add_argument("--overlap-words", type=int, default=40)
+    parser.add_argument("--preprocessing-version", choices=preprocessing.SUPPORTED_VERSIONS, default=preprocessing.VERSION)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--offline-only", action="store_true", help="Default; cache misses fail")
     modes.add_argument("--allow-network", action="store_true", help="Explicitly permit revision API cache misses")
@@ -587,7 +602,7 @@ def main(argv=None):
         result = assemble(discovery_path=args.discovery, discovery_cache_dir=args.discovery_cache_dir,
             output_dir=args.output_dir, cutoff=args.cutoff, store_dir=args.store_dir, revision_cache_dir=args.revision_cache_dir,
             reuse_snapshots=args.reuse_snapshot, chunk_words=args.chunk_words, overlap_words=args.overlap_words,
-            revalidate_cutoff=args.revalidate_cutoff, allow_network=args.allow_network,
+            revalidate_cutoff=args.revalidate_cutoff, allow_network=args.allow_network, preprocessing_version=args.preprocessing_version,
             user_agent=args.user_agent, request_delay=args.request_delay)
     except (ValueError, OSError) as error:
         parser.exit(2, f"Corpus assembly failed: {error}\n")

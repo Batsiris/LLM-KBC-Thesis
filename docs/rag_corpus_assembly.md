@@ -321,3 +321,21 @@ artifacts keep their existing schemas and defaults. No archived artifact is migr
 or overwritten. Profile the 82-article pilot before scaling: archive import scans
 passage lists per document, validation rereads raw caches, per-article plus aggregate
 text/passages consume duplicate storage, and concurrent store writers have no lock.
+
+## Explicit preprocessing policy
+
+Assembly defaults to `wikipedia-preprocessing-v1`. Opt in with
+`--preprocessing-version wikipedia-preprocessing-v2` (Python keyword
+`preprocessing_version`). The existing `preprocessing_policy` manifest field is
+the validated selector; the assembly container schema remains unchanged. Readers
+reconstruct store paths and every aggregate using this recorded policy. Unknown
+policies and cross-policy passage records are rejected.
+
+Raw article slots and revision-cache keys are unchanged. Processed filenames hash
+the complete passage configuration, including its policy version, so V1 and V2
+coexist without overwriting one another. Explicit imports with another passage
+policy fail; supply `--reuse-snapshot CORPUS - CACHE` to reuse only the validated
+raw revisions and generate new passages. Existing compatible imports and chunk
+configuration handling retain their V1 behavior. Reuse requires integrity checks,
+not file presence. See [preprocessing V2](wikipedia_preprocessing.md#opt-in-table-aware-v2-rag-0455)
+for the bounded policy and proposed offline comparison commands.

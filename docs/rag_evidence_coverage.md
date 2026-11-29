@@ -360,3 +360,17 @@ runtime, peak RSS and bundle sizes on the real pilot (for example using
 `$RUN_ROOT/replay`; compare all four files with `cmp`.
 Archive gold-bearing diagnostics separately outside temporary scratch. No real
 HPC experiment was run during implementation.
+
+## Comparing preprocessing V1 and V2
+
+The V3 diagnostic reader accepts witness configurations from both explicitly
+supported preprocessing policies. Only configuration dispatch changes; lexical
+and numeric matching, exclusions, ambiguity and aggregation remain unchanged.
+Upstream assembly/passage readers still reject mixed or inconsistent policies.
+The diagnostic schema and matching policy remain V3. New implementation hashes
+legitimately change manifests; historical manifests are not rewritten.
+
+`--verify-pilot` remains the original V1-specific assertion (including retrieval
+hash and passage count). Use the generic diagnostic CLI with the pinned training
+SHA256 for V2 and separately verify historical inputs and query identities.
+See the [controlled preprocessing comparison](wikipedia_preprocessing.md#controlled-offline-aristotle-comparison-proposed-not-executed).

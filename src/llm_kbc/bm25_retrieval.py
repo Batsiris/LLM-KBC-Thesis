@@ -109,11 +109,13 @@ def load_passages(passages_path: str | Path, corpus_path: str | Path, *,
     manifest = _json_object(original["passage_manifest"], str(manifest_path))
     config = manifest.get("configuration", {})
     if (manifest.get("schema_version") != "evidence-passages-v1" or manifest.get("status") != "complete"
-            or manifest.get("preprocessing_version") != preprocessing.VERSION
+            or not isinstance(manifest.get("preprocessing_version"), str)
+            or manifest["preprocessing_version"] not in preprocessing.SUPPORTED_VERSIONS
             or manifest.get("mwparserfromhell") != preprocessing.PARSER_VERSION
             or not isinstance(config, dict)):
         raise RetrievalError("Incomplete or incompatible passage manifest")
-    passage_config = preprocessing._configuration(config.get("chunk_words"), config.get("overlap_words"))
+    passage_config = preprocessing._configuration(config.get("chunk_words"), config.get("overlap_words"),
+        preprocessing_version=manifest["preprocessing_version"])
     if config != {"chunk_words": passage_config["chunk_words"], "overlap_words": passage_config["overlap_words"],
                   "word_definition": "Unicode non-whitespace runs", "section_local": True}:
         raise RetrievalError("Incompatible passage configuration")

@@ -19,6 +19,20 @@ from llm_kbc.prediction_io import load_predictions
 SHA = "a" * 40
 
 
+def test_cache_only_weight_loading_never_retries_or_falls_back(torch_runtime):
+    events, _ = torch_runtime
+    attempts = []
+    def missing(model, **kwargs):
+        attempts.append(kwargs)
+        raise FileNotFoundError("Missing pinned cached weights")
+    sys.modules["transformers"].AutoModelForCausalLM.from_pretrained = missing
+    with pytest.raises(FileNotFoundError, match="cached weights"):
+        bm._load_generator(bm.RunConfig("synthetic/model", SHA, 0), Tokenizer(),
+            {"context_limit": 4096}, None, local_files_only=True)
+    assert len(attempts) == 1 and attempts[0]["local_files_only"] is True
+    assert attempts[0]["revision"] == SHA and "generate" not in events
+
+
 @pytest.mark.parametrize("shots", [0, 1, 3, 5])
 def test_shared_serializer_preserves_baseline_messages_counts_hashes_and_defaults(data, cpu_runtime, shots):
     directory, dataset = data

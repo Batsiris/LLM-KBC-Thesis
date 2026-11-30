@@ -26,6 +26,13 @@ def configuration():
     return context.load_configuration(CONFIG_PATH)
 
 
+def test_gemma_default_matches_supplied_historical_configuration(configuration):
+    gemma = configuration["models"][3]
+    assert gemma["model"] == "google/gemma-4-31B-it" and gemma["thinking"] == "default"
+    metadata = profiles(configuration)[3].metadata
+    assert "enable_thinking" not in metadata["serialization"]["chat_template_configuration"]
+
+
 def query(subject="Synthetic subject", relation="hasArea"):
     return rag_query.build_query(rag_query.QueryInput(subject, relation,
         relation_namespace=rag_query.LM_KBC_2026_NAMESPACE))

@@ -23,7 +23,7 @@ arbitrary new subjects/pairs are supported, arbitrary new task semantics are not
 | Qwen/Qwen3.5-9B | `c202236235762e1c871ad0ccb60c8ee5ba337b9a` | AutoTokenizer/Jinja | disabled | BF16, no quantization |
 | mistralai/Ministral-3-14B-Instruct-2512 | `29439f81c2be264d8d393273f99e7db9c0961120` | Mistral backend, `tekken.json` | native default | FP8 checkpoint explicitly dequantized to BF16 |
 | ibm-granite/granite-4.1-8b | `1504002f650e656a0a3789d99574df12e3e94ed0` | AutoTokenizer/Jinja | native default | BF16, no quantization |
-| google/gemma-4-31B-it | `842da3794eaa0b77d5f08bae87a17459d91ff475` | AutoTokenizer/Jinja | explicitly disabled | NF4, double quantization, BF16 compute |
+| google/gemma-4-31B-it | `842da3794eaa0b77d5f08bae87a17459d91ff475` | AutoTokenizer/Jinja | native default | NF4, double quantization, BF16 compute |
 
 These are new packing profiles, not claims of executed RAG inference. The intended
 later generation settings remain greedy (`do_sample=False`, one beam), seed 0,
@@ -31,15 +31,15 @@ later generation settings remain greedy (`do_sample=False`, one beam), seed 0,
 packing loads neither quantized nor unquantized weights. This artifact establishes
 tokenizer compatibility, not future GPU memory feasibility or generation behavior.
 
-**Historical Gemma thinking remains unverified:** available evaluation reports do
-not establish it, a documentation example disables thinking, and the shared Slurm
-script uses the native default. Inspect the original Aristotle prepared manifests,
-metadata and logs before freezing the final experimental profile. Do not relabel
-old runs. Changing a revision, thinking mode, roster, serialization setting or
-prompt changes packing identity and requires fresh artifacts. No old baseline is
-modified. The four actual tokenizer snapshots and modern Mistral backend are not
-available in the local test environment; synthetic tests are not four-model
-tokenizer verification.
+**Gemma synchronization:** the supplied Aristotle audit records `thinking: default`
+in all six archived Gemma manifest/metadata files. Its pinned template uses
+`enable_thinking | default(false)`. A CPU comparison of 103 pilot prompt/prefix
+variants found identical token IDs and rendered text for default and explicitly
+disabled thinking. This is evidence for those tested prompts, not all possible
+inputs. The completed four-tokenizer CPU pilot used a separate configuration with
+Gemma default. The tracked configuration now matches it; original archives are
+never relabelled. Actual generation-format compatibility still requires the
+[Standard RAG CPU preflight](rag_inference.md).
 
 ## Shared-ranked-prefix-v1
 
@@ -201,7 +201,9 @@ publication; the tokenizer-backed reader repeats this binding. Library/asset
 changes require a fresh packing identity. Equivalent inventories at different
 cache locations preserve identity. Cache availability is a prerequisite, not
 something this command repairs. Actual four-profile compatibility under the
-Aristotle modern environment remains to be verified without downloads.
+Aristotle modern environment was reported successful for the actual four-tokenizer
+packing pilot, including Linux blob symlinks and native tekken. This archive was
+not locally inspected. Generation tensor formats remain a separate preflight.
 
 Public Python interfaces: `build_messages`, `pack_prefix`, `pack_contexts`,
 `load_contexts`, `load_configuration`, `load_tokenizers`, `summarize`. Supply the
@@ -213,10 +215,10 @@ one model. `TokenizerProfile.measure(messages)` must equal that model's
 IDs before generation against `preflight['prompt_token_hashes']`; populate that
 map using `messages_sha256` and the corresponding recorded `input_ids_sha256`,
 preserve the same pinned profile/chat configuration, and also check the recorded
-input length. Generation integration and its output artifacts are intentionally
-not implemented here.
+input length. Generation integration consumes these frozen messages through
+`llm_kbc.rag_inference`; see [inference contracts and commands](rag_inference.md).
 
-## Proposed Aristotle CPU pilot (not executed)
+## Aristotle CPU packing and replay commands
 
 The exact new V2-preprocessing assembly/retrieval paths have not been supplied.
 Do **not** substitute the old V1-specific retrieval hash or passage count. Set the
@@ -263,8 +265,8 @@ No Slurm GPU allocation is needed; run on a permitted CPU allocation according t
 site policy. Configuration loading can import Transformers model-class definitions
 but never instantiates them. If other models have different existing cache roots,
 add the corresponding `--model-cache` arguments rather than copying/downloading
-assets. The command fails if any snapshot is absent. The pilot is provisional
-until archived Gemma metadata is reviewed.
+assets. The command fails if any snapshot is absent. The historical Gemma review and original packing pilot are complete according to
+the supplied Aristotle results. Use fresh paths for the post-integration repack.
 
 The `pack` command also performs tokenizer-backed read verification. Its summary
 prints retained/dropped distributions, explicit no-evidence outcomes and counts of

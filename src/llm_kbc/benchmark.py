@@ -1,6 +1,7 @@
 """Model-configurable LM-KBC runs and separate offline reports; no model selection."""
 
 import argparse
+import copy
 import hashlib
 import inspect
 import json
@@ -11,6 +12,7 @@ import sys
 import time
 import warnings
 from dataclasses import asdict, dataclass
+from collections.abc import Mapping
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -303,7 +305,60 @@ def _tokenizer_preflight(config: RunConfig, prompts: list, cache_dir: Path | Non
     return tokenizer, preflight
 
 
-def _load_generator(config: RunConfig, tokenizer, preflight: dict, cache_dir: Path | None):
+def _verified_batch(tokenizer, messages, chat, expected, *, expected_chat, device=None):
+    """RAG-only native tensor serialization, shared by CPU preflight and generation.
+
+    No rendering round trip, padding removal, coercion or alternate tokenizer call.
+    Only text tensors with one unpadded sequence are supported.
+    """
+    import torch
+
+    if (json.dumps(chat, sort_keys=True, allow_nan=False) != json.dumps(expected_chat, sort_keys=True, allow_nan=False)
+            or chat.get("tokenize") is not True
+            or chat.get("truncation") is not False):
+        raise Error("Generation chat settings differ from packing")
+    before = copy.deepcopy(messages)
+    if _chat_hash(messages) != expected["messages_sha256"]:
+        raise Error("Generation messages differ from packing")
+    encoded = tokenizer.apply_chat_template(messages, **chat, return_tensors="pt", return_dict=True)
+    if messages != before:
+        raise Error("Generation tokenizer changed logical messages")
+    batch = dict(encoded) if isinstance(encoded, Mapping) else {"input_ids": encoded}
+    if "input_ids" not in batch or set(batch) - {"input_ids", "attention_mask", "token_type_ids", "position_ids"}:
+        raise Error("Unsupported generation input fields")
+    if any(not torch.is_tensor(value) for value in batch.values()):
+        raise Error("Generation inputs must be native tensors")
+    if device is not None:
+        batch = {key: value.to(device) for key, value in batch.items()}
+    values = {}
+    for key, tensor in batch.items():
+        rows = tensor.tolist()
+        if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], list)
+                or not rows[0] or any(type(v) is not int for v in rows[0])):
+            raise Error("Generation requires one nonempty integral token sequence per input field")
+        values[key] = rows[0]
+    tokens = values["input_ids"]
+    count = len(tokens)
+    if any(v < 0 for v in tokens) or any(len(v) != count for v in values.values()):
+        raise Error("Invalid generation token IDs or input field lengths")
+    if ("attention_mask" in values and values["attention_mask"] != [1] * count
+            or "token_type_ids" in values and values["token_type_ids"] != [0] * count
+            or "position_ids" in values and values["position_ids"] != list(range(count))):
+        raise Error("Padding, masks or auxiliary fields contradict the packed sequence")
+    digest = hashlib.sha256(json.dumps(tokens).encode("utf-8")).hexdigest()
+    if (type(expected["input_tokens"]) is not int or count != expected["input_tokens"]
+            or count > 3584 or digest != expected["input_ids_sha256"]):
+        raise Error("Actual generation input count/hash differs from packing")
+    # Raw native tensors do not carry a mask. Explicit ones prevent generate()
+    # from inferring padding from token values and hiding verified prompt tokens.
+    if "attention_mask" not in batch:
+        batch["attention_mask"] = torch.ones_like(batch["input_ids"])
+    return batch, {"messages_sha256": expected["messages_sha256"],
+        "input_tokens": count, "input_ids_sha256": digest}
+
+
+def _load_generator(config: RunConfig, tokenizer, preflight: dict, cache_dir: Path | None, *,
+                    verified_inputs=None, local_files_only=False):
     """Explicit single-GPU precision/quantization; model-native EOS, no remote code."""
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     import torch
@@ -334,6 +389,8 @@ def _load_generator(config: RunConfig, tokenizer, preflight: dict, cache_dir: Pa
         "revision": config.revision, "cache_dir": cache_dir, "trust_remote_code": False,
         "torch_dtype": getattr(torch, config.dtype), "attn_implementation": "eager", "use_safetensors": True,
     }
+    if local_files_only:
+        load_kwargs["local_files_only"] = True
     quantization = None
     if config.quantization == "nf4":
         # Require these packages; never install, offload, shard or change dtype automatically.
@@ -382,6 +439,19 @@ def _load_generator(config: RunConfig, tokenizer, preflight: dict, cache_dir: Pa
             update_memory()
             save_warnings(captured)
     model.eval()
+    model_identity = {}
+    if verified_inputs is not None:
+        loaded_config = getattr(model, "config", None)
+        loaded_revision = getattr(loaded_config, "_commit_hash", None)
+        loaded_type = getattr(loaded_config, "model_type", None)
+        if (loaded_type != preflight["model_type"]
+                or loaded_revision is not None and loaded_revision != config.revision):
+            raise Error("Loaded model configuration contradicts the pinned profile")
+        four_bit = getattr(model, "is_loaded_in_4bit", None)
+        if config.quantization == "nf4" and four_bit is False:
+            raise Error("Loaded model contradicts requested NF4 loading")
+        model_identity = {"loaded_model_revision": loaded_revision, "loaded_model_type": loaded_type,
+            "loaded_in_4bit": four_bit, "model_cache_only": local_files_only}
     eos = model.generation_config.eos_token_id
     pad = tokenizer.pad_token_id
     if pad is None or pad < 0:
@@ -397,10 +467,21 @@ def _load_generator(config: RunConfig, tokenizer, preflight: dict, cache_dir: Pa
     torch.cuda.synchronize()
     load_seconds = time.perf_counter() - started
 
+    verified = []
+
     def generate(messages):
-        batch = tokenizer.apply_chat_template(
-            messages, **preflight["chat_template_configuration"], return_tensors="pt", return_dict=True,
-        ).to(model.device)
+        checked = None
+        if verified_inputs is not None:
+            key = _chat_hash(messages)
+            if key not in verified_inputs["records"]:
+                raise Error("Generation messages have no packed input identity")
+            batch, checked = _verified_batch(tokenizer, messages, preflight["chat_template_configuration"],
+                verified_inputs["records"][key], expected_chat=verified_inputs["chat_template_configuration"],
+                device=model.device)
+        else:
+            batch = tokenizer.apply_chat_template(
+                messages, **preflight["chat_template_configuration"], return_tensors="pt", return_dict=True,
+            ).to(model.device)
         length = batch["input_ids"].shape[1]
         if length + config.max_new_tokens > preflight["context_limit"]:
             raise Error("Prompt no longer fits the preflight context window")
@@ -414,6 +495,8 @@ def _load_generator(config: RunConfig, tokenizer, preflight: dict, cache_dir: Pa
                 with torch.inference_mode():
                     output = model.generate(**batch, generation_config=generation)
                 torch.cuda.synchronize()
+                if checked is not None:
+                    verified.append(checked)
                 return tokenizer.decode(output[0, length:], skip_special_tokens=True)
             finally:
                 update_memory()
@@ -435,6 +518,7 @@ def _load_generator(config: RunConfig, tokenizer, preflight: dict, cache_dir: Pa
         "gpu_total_memory_bytes": properties.total_memory, "gpu_free_before_load_bytes": free_bytes,
         "gpu_compute_capability": list(torch.cuda.get_device_capability(0)),
         "cudnn": torch.backends.cudnn.version(), "versions": _versions(), "model_load_seconds": load_seconds,
+        **({"generation_input_verification": verified, **model_identity} if verified_inputs is not None else {}),
     }
 
 

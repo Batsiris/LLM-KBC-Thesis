@@ -911,12 +911,17 @@ Shared Standard RAG context preparation is available through
 `python -m llm_kbc.rag_context --help`. It validates V2-preprocessed query-specific
 BM25 artifacts and freezes one ranked evidence prefix fitting all four pinned
 native tokenizer profiles (4096 context, 512 reserved generation tokens).
-It is cache-only and CPU-only: no weights or RAG generation are implemented here.
+Packing is cache-only and CPU-only; it loads no weights and performs no generation.
 See [packing policy, artifacts, verification and proposed Aristotle pilot](docs/rag_context.md)
 and [the explicit four-model configuration](configs/rag_context_v1.json).
-Historical Gemma thinking remains unverified; the new disabled-thinking profile
-is provisional until archived runtime metadata is inspected. Existing baseline
-prompts and inference defaults remain unchanged.
+The tracked Gemma profile now uses the archived native `default` setting. The
+supplied 103-variant CPU comparison established equivalence to explicitly disabled
+thinking for those prompts only. Existing baseline artifacts are unchanged.
+Standard RAG inference, CPU generation-format preflight, strict completed-run
+verification and separate official reporting are available through
+`python -m llm_kbc.rag_inference --help`; see
+[contracts, artifacts, repacking and Aristotle commands](docs/rag_inference.md).
+GPU RAG inference has not been executed by this implementation task.
 
 - `src/llm_kbc/`: inspector, prediction parser, zero-shot inference, and evaluation interface/CLI.
 - `src/llm_kbc/few_shot.py`: training-only demonstration selection and prompt preparation.

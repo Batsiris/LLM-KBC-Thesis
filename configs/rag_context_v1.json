@@ -44,7 +44,7 @@
       "revision": "842da3794eaa0b77d5f08bae87a17459d91ff475",
       "tokenizer_revision": "842da3794eaa0b77d5f08bae87a17459d91ff475",
       "backend": "native-jinja",
-      "thinking": "disabled",
+      "thinking": "default",
       "dtype": "bfloat16",
       "quantization": "nf4"
     }

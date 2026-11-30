@@ -195,7 +195,7 @@ eager attention, batch size one and strict deterministic-algorithm checks.
 | `Qwen/Qwen2.5-3B-Instruct` | `aa8e72537993ba99e69dfaafa59ed015b17504d1` | Existing `AutoModelForCausalLM` / `qwen2` | Archived baseline; preserve original runner/environment/artifacts |
 | `Qwen/Qwen3.5-9B` | `c202236235762e1c871ad0ccb60c8ee5ba337b9a` | `Qwen3_5ForConditionalGeneration` | Completed 0/3/5-shot per researcher; preserve actual archived configuration/results |
 | `mistralai/Ministral-3-14B-Instruct-2512` | `29439f81c2be264d8d393273f99e7db9c0961120` | `Mistral3For` + `ConditionalGeneration`, inner `ministral3` | **BF16 dequantization of supplied FP8 weights**, full checkpoint, single GPU |
-| `google/gemma-4-31B-it` | `842da3794eaa0b77d5f08bae87a17459d91ff475` | `Gemma4ForConditionalGeneration` | Unchanged explicit NF4/BF16, thinking disabled |
+| `google/gemma-4-31B-it` | `842da3794eaa0b77d5f08bae87a17459d91ff475` | `Gemma4ForConditionalGeneration` | Explicit NF4/BF16, native thinking default (archived runs) |
 | `ibm-granite/granite-4.1-8b` | `1504002f650e656a0a3789d99574df12e3e94ed0` | `GraniteForCausalLM`; upstream also registers `AutoModelForCausalLM` | Native BF16, no quantization, native template defaults |
 
 The split spelling of the Mistral class concatenates to its exact public symbol;
@@ -376,13 +376,13 @@ metadata at running, but cannot publish a partial final prediction file.
 If throughput predicts >05:55 per full condition, stop and plan an explicitly
 reviewed collection protocol; do not silently shard/resume or extend budgets.
 
-Gemma's existing explicit configuration stays unchanged. On an allocated GPU:
+Archived Gemma runs used native thinking default; these commands retain that setting. On an allocated GPU:
 
 ```bash
 for SHOTS in 0 3 5; do
   "$BENCH_PYTHON" -m llm_kbc.benchmark run --model google/gemma-4-31B-it \
     --revision 842da3794eaa0b77d5f08bae87a17459d91ff475 \
-    --shots "$SHOTS" --dtype bfloat16 --quantization nf4 --thinking disabled \
+    --shots "$SHOTS" --dtype bfloat16 --quantization nf4 --thinking default \
     --determinism strict --seed 0 --max-new-tokens 512 --context-limit 4096 \
     --dataset data/lm_kbc_2026/val.jsonl --expected-records 475 \
     --output-root "$BENCH_OUTPUT_ROOT" --cache-dir "$HF_HUB_CACHE" \

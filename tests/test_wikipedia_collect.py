@@ -23,6 +23,187 @@ def payload(title="Synthetic article", page_id=1, revision=10, timestamp="2026-0
     }}
 
 
+def hidden_payload(*, contentformat=False):
+    data = payload()
+    slot = {"contentmodel": "wikitext", "texthidden": True}
+    if contentformat:
+        slot["contentformat"] = "text/x-wiki"
+    data["query"]["pages"][0]["revisions"][0]["slots"]["main"] = slot
+    return data
+
+
+@pytest.mark.parametrize("contentformat", [False, True])
+@pytest.mark.parametrize("continuation", [False, True])
+def test_availability_v2_hidden_native_report_and_offline_replay(tmp_path, monkeypatch, contentformat, continuation):
+    data = hidden_payload(contentformat=contentformat)
+    if continuation:
+        data["continue"] = {"continue": "||", "rvcontinue": "opaque-next-revision"}
+    kwargs = inputs(tmp_path, [{"page_id": 1}])
+    cutoff = "2026-07-01T00:00:00Z"
+    calls = mock_api(monkeypatch, [data])
+    report = live({**kwargs, "cutoff": cutoff})
+    assert len(calls) == 1 and report["status"] == "incomplete"
+    record = report["records"][0]
+    assert record["status"] == "failed" and record["cutoff_satisfied"] is True
+    assert record["revision_id"] == "10" and record["revision_timestamp"] == data["query"]["pages"][0]["revisions"][0]["timestamp"]
+    assert not kwargs["output_path"].exists()
+    frozen = {p: p.read_bytes() for p in kwargs["cache_dir"].iterdir()}
+    monkeypatch.setattr(wiki, "urlopen", lambda *a, **k: pytest.fail("Offline replay made HTTP request"))
+    snapshot, reference = wiki._snapshot("https://en.wikipedia.org/w/api.php", wiki._params({"page_id": 1}, cutoff),
+        kwargs["cache_dir"], allow_network=False, user_agent=None, delay=1.0)
+    assert reference == record["cache"] and snapshot["retrieved_at"] == record["retrieved_at"]
+    for policy in (None, wiki.OUTCOME_POLICY_V1):
+        options = {} if policy is None else {"outcome_policy": policy}
+        with pytest.raises(wiki.CollectionError) as error:
+            wiki.article_outcome(snapshot, {"page_id": 1}, "en", cutoff, **options)
+        assert not isinstance(error.value, wiki.TerminalArticleOutcome)
+    for _ in range(2):
+        with pytest.raises(wiki.TerminalArticleOutcome) as result:
+            wiki.article_outcome(snapshot, {"page_id": 1}, "en", cutoff, outcome_policy=wiki.OUTCOME_POLICY_V2)
+        assert (result.value.status, result.value.reason) == ("unavailable", "hidden_revision_content")
+    assert all(p.read_bytes() == data for p, data in frozen.items())
+
+
+@pytest.mark.parametrize("slot", [
+    {"contentmodel": "wikitext", "contentformat": "text/x-wiki"},
+    {"contentmodel": "wikitext", "contentformat": "text/x-wiki", "texthidden": False},
+    *[{"contentmodel": "wikitext", "texthidden": True, "content": text} for text in ("visible", "", None, [], {})],
+    *[{"contentmodel": "wikitext", "contentformat": "text/x-wiki", "texthidden": flag, "content": "visible"}
+      for flag in (1, 0, "true", "", None, [], {})],
+    *[{"texthidden": True, "contentmodel": model} for model in (None, "", "json", True, {}, [])],
+    {"texthidden": True},
+    *[{"contentmodel": "wikitext", "texthidden": True, "contentformat": fmt}
+      for fmt in (None, "", "application/json", True, {}, [])],
+    {"contentmodel": "wikitext", "texthidden": True, "*": "legacy source"},
+    None, [], "invalid slot",
+])
+def test_availability_v2_rejects_malformed_or_contradictory_slots(slot):
+    data = hidden_payload()
+    data["query"]["pages"][0]["revisions"][0]["slots"]["main"] = slot
+    with pytest.raises(wiki.CollectionError) as error:
+        wiki.article_outcome({"response_body": json.dumps(data)}, {"page_id": 1}, "en", "2026-07-01T00:00:00Z",
+            outcome_policy=wiki.OUTCOME_POLICY_V2)
+    assert not isinstance(error.value, wiki.TerminalArticleOutcome)
+
+
+@pytest.mark.parametrize("flag", [False, "absent"])
+def test_availability_v2_visible_source_and_false_marker(flag):
+    data = payload()
+    if flag is False:
+        data["query"]["pages"][0]["revisions"][0]["slots"]["main"]["texthidden"] = flag
+    snapshot = {"response_body": json.dumps(data), "retrieved_at": STAMP}
+    ordinary = wiki.article_outcome(snapshot, {"page_id": 1}, "en", "2026-07-01T00:00:00Z")
+    assert wiki.article_outcome(snapshot, {"page_id": 1}, "en", "2026-07-01T00:00:00Z",
+        outcome_policy=wiki.OUTCOME_POLICY_V2) == ordinary
+
+
+@pytest.mark.parametrize("level", ["payload", "query", "page", "revision", "slots"])
+def test_availability_v2_does_not_accept_other_marker_placements(level):
+    data = payload()
+    page = data["query"]["pages"][0]
+    revision = page["revisions"][0]
+    target = {"payload": data, "query": data["query"], "page": page, "revision": revision, "slots": revision["slots"]}[level]
+    target["texthidden"] = True
+    with pytest.raises(wiki.CollectionError, match="placement"):
+        wiki.article_outcome({"response_body": json.dumps(data)}, {"page_id": 1}, "en", None,
+            outcome_policy=wiki.OUTCOME_POLICY_V2)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda p: p["query"]["pages"][0].update(pageid=2),
+    lambda p: p["query"]["pages"][0].update(pageid=True),
+    lambda p: p["query"]["pages"][0].update(ns=1),
+    lambda p: p["query"]["pages"][0].update(pagelanguage="el"),
+    lambda p: p["query"]["pages"][0].pop("title"),
+    lambda p: p["query"].pop("rightsinfo"),
+    lambda p: p["query"].update(rightsinfo={"text": "license"}),
+    lambda p: p["query"]["pages"][0]["revisions"][0].update(revid=0),
+    lambda p: p["query"]["pages"][0]["revisions"][0].update(revid=True),
+    lambda p: p["query"]["pages"][0]["revisions"][0].update(timestamp="invalid"),
+    lambda p: p["query"]["pages"][0]["revisions"][0].update(timestamp="2027-01-01T00:00:00Z"),
+    lambda p: p["query"]["pages"][0].update(redirect=True),
+    lambda p: p["query"].update(redirects=[{"from": "A", "to": "B"}]),
+    lambda p: p.update(error={"code": "maxlag"}),
+    lambda p: p.update(warnings={}),
+    *[lambda p, v=v: p.update({"continue": v}) for v in (None, {}, {"continue": "||"},
+        {"continue": "||", "rvcontinue": False}, {"continue": "||", "rvcontinue": "bad\nvalue"})],
+])
+def test_availability_v2_hidden_preserves_existing_validation(mutate):
+    data = hidden_payload()
+    mutate(data)
+    with pytest.raises(wiki.CollectionError) as error:
+        wiki.article_outcome({"response_body": json.dumps(data)}, {"page_id": 1}, "en", "2026-07-01T00:00:00Z",
+            outcome_policy=wiki.OUTCOME_POLICY_V2)
+    assert not isinstance(error.value, wiki.TerminalArticleOutcome)
+
+
+@pytest.mark.parametrize("policy", [None, "", "unknown", True, [], {}])
+def test_availability_v2_unknown_policy_is_controlled(policy):
+    with pytest.raises(wiki.CollectionError, match="outcome policy"):
+        wiki.article_outcome({}, {}, "en", None, outcome_policy=policy)
+
+
+@pytest.mark.parametrize("missing_page", [False, True])
+def test_availability_v2_outer_marker_cannot_bypass_through_revisionless_outcome(missing_page):
+    data = payload()
+    page = data["query"]["pages"][0]
+    page.pop("revisions"); page["texthidden"] = True
+    if missing_page:
+        page["missing"] = True
+    with pytest.raises(wiki.CollectionError, match="placement") as error:
+        wiki.article_outcome({"response_body": json.dumps(data)}, {"page_id": 1}, "en", None,
+            outcome_policy=wiki.OUTCOME_POLICY_V2)
+    assert not isinstance(error.value, wiki.TerminalArticleOutcome)
+
+
+@pytest.mark.parametrize("marker", ["contenthidden", "sha1hidden", "suppressed"])
+def test_availability_v2_does_not_infer_equivalent_marker_names(marker):
+    data = hidden_payload()
+    main = data["query"]["pages"][0]["revisions"][0]["slots"]["main"]
+    main.pop("texthidden"); main[marker] = True
+    with pytest.raises(wiki.CollectionError) as error:
+        wiki.article_outcome({"response_body": json.dumps(data)}, {"page_id": 1}, "en", None,
+            outcome_policy=wiki.OUTCOME_POLICY_V2)
+    assert not isinstance(error.value, wiki.TerminalArticleOutcome)
+
+
+def test_availability_v2_native_collector_and_v1_behavior_match_frozen_source():
+    import ast
+    import subprocess
+    import types
+    from dataclasses import asdict
+    from pathlib import Path
+    root = Path(__file__).parents[1]
+    frozen = subprocess.run(["git", "show", "3c96ca30d9586d5ec43622b2c1b77616575d6eb8:src/llm_kbc/wikipedia_collect.py"],
+        cwd=root, capture_output=True, check=True).stdout.decode("utf-8")
+    before = ast.parse(frozen); after = ast.parse(Path(wiki.__file__).read_text(encoding="utf-8"))
+    names = ("_document", "_snapshot", "_params", "_fetch", "collect_wikipedia")
+    for name in names:
+        old = next(n for n in before.body if isinstance(n, ast.FunctionDef) and n.name == name)
+        new = next(n for n in after.body if isinstance(n, ast.FunctionDef) and n.name == name)
+        assert ast.dump(old) == ast.dump(new), name
+    old_module = types.ModuleType("llm_kbc._frozen_collection")
+    old_module.__package__ = "llm_kbc"
+    exec(compile(frozen, "frozen_collection", "exec"), old_module.__dict__)
+    values = [payload(), hidden_payload(), hidden_payload(contentformat=True)]
+    for flag in (True, False, 1, "true", None):
+        data = payload()
+        data["query"]["pages"][0]["revisions"][0]["slots"]["main"]["texthidden"] = flag
+        values.append(data)
+    def outcome(module, snapshot, **kw):
+        try:
+            return ("document", asdict(module.article_outcome(snapshot, {"page_id": 1}, "en", "2026-07-01T00:00:00Z", **kw)))
+        except module.TerminalArticleOutcome as error:
+            return (error.status, error.reason)
+        except module.CollectionError as error:
+            return ("execution_failure", str(error))
+    for data in values:
+        snapshot = {"response_body": json.dumps(data), "retrieved_at": STAMP}
+        expected = outcome(old_module, snapshot)
+        assert outcome(wiki, snapshot) == expected
+        assert outcome(wiki, snapshot, outcome_policy=wiki.OUTCOME_POLICY_V1) == expected
+
+
 @pytest.mark.parametrize("kind,reason", [("missing", "missing_page"), ("no_revision", "no_eligible_revision"),
     ("empty", "empty_source"), ("unsupported", "unsupported_source")])
 def test_structured_outcome_is_opt_in_and_standalone_remains_incomplete(tmp_path, monkeypatch, kind, reason):

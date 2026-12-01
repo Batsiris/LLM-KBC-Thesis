@@ -18,7 +18,7 @@ from . import wikipedia_preprocess as preprocessing
 
 
 VERSION = "rag-corpus-assembly-v2"
-OUTCOME_POLICY = "historical-evidence-availability-v1"
+OUTCOME_POLICY = collection.OUTCOME_POLICY_V1
 OUTPUT_FILES = ("query_articles.jsonl", "query_availability.jsonl", "articles.jsonl", "corpus.jsonl",
                 "corpus.jsonl.manifest.json", "corpus.jsonl.collection.json",
                 "passages.jsonl", "passages.jsonl.manifest.json", "passages.jsonl.diagnostics.jsonl")
@@ -108,7 +108,7 @@ def _passages(path, source, cache, config=None, *, allow_duplicate_content=False
     return rows, diagnostics, fingerprints
 
 
-def _imports(snapshots, config, preprocessing_version=preprocessing.VERSION):
+def _imports(snapshots, config, preprocessing_version=preprocessing.VERSION, outcome_policy=OUTCOME_POLICY):
     """Explicit archive triples: (corpus, passages or None/'-', original cache)."""
     result = {}
     for source, passages, cache in snapshots:
@@ -128,6 +128,8 @@ def _imports(snapshots, config, preprocessing_version=preprocessing.VERSION):
                 rows, diagnostics = None, None  # Valid archive; generate the requested new configuration.
         for document in documents:
             record = metadata[document.doc_id]
+            if outcome_policy == collection.OUTCOME_POLICY_V2:
+                _validate_collected_outcome(document, record, cache, config["cutoff"], outcome_policy)
             page_id = record["page_id"]
             if page_id in result:
                 raise AssemblyError(f"Ambiguous reuse sources for page ID {page_id}; supply one archive")
@@ -204,7 +206,16 @@ def _write_passages(path, source, cache, config, rows, diagnostics, *, assembled
     corpus._publish(Path(str(path) + ".manifest.json"), corpus._json_bytes(manifest))
 
 
-def _stored_snapshot(source, cache, page_id, config):
+def _validate_collected_outcome(document, record, cache, cutoff, outcome_policy):
+    """Use the same policy for native success, imported documents and readers."""
+    snapshot, reference = collection._snapshot(discovery.ENDPOINT, collection._params(record["request"], cutoff),
+        cache, allow_network=False, user_agent=None, delay=1.0)
+    if (reference != record["cache"] or collection.article_outcome(snapshot, record["request"], "en", cutoff,
+            outcome_policy=outcome_policy) != document):
+        raise AssemblyError("Stored article outcome/provenance mismatch")
+
+
+def _stored_snapshot(source, cache, page_id, config, outcome_policy=OUTCOME_POLICY):
     documents, metadata, _ = _snapshot(source, cache, config["cutoff"])
     if len(documents) != 1 or metadata[documents[0].doc_id]["page_id"] != page_id:
         raise AssemblyError("Stored article page identity/coverage mismatch")
@@ -215,15 +226,13 @@ def _stored_snapshot(source, cache, page_id, config):
     if (collection._requests(requests) != [record["request"]]
             or report.get("input_records") != 1 or report.get("input_sha256") != corpus._sha256(requests)):
         raise AssemblyError("Stored article request provenance mismatch")
-    snapshot, reference = collection._snapshot(discovery.ENDPOINT, collection._params(record["request"], config["cutoff"]),
-        cache, allow_network=False, user_agent=None, delay=1.0)
-    if reference != record["cache"] or collection.article_outcome(snapshot, record["request"], "en", config["cutoff"]) != document:
-        raise AssemblyError("Stored article outcome/provenance mismatch")
+    _validate_collected_outcome(document, record, cache, config["cutoff"], outcome_policy)
     return document, record
 
 
-def _article(source, passages, cache, page_id, config, preprocessing_version=preprocessing.VERSION):
-    document, record = _stored_snapshot(source, cache, page_id, config)
+def _article(source, passages, cache, page_id, config, preprocessing_version=preprocessing.VERSION,
+             outcome_policy=OUTCOME_POLICY):
+    document, record = _stored_snapshot(source, cache, page_id, config, outcome_policy)
     rows, diagnostics, _ = _passages(passages, source, cache, config, preprocessing_version=preprocessing_version)
     paths = {"requests.jsonl": source.parent / "requests.jsonl",
              **{p.name: p for p in (source, Path(str(source) + ".manifest.json"), Path(str(source) + ".collection.json"),
@@ -242,7 +251,7 @@ def _entry(page_id, key, passages, bundle, collection_action, preprocessing_acti
         "passage_count": len(rows), "unprocessed_events": diagnostic["unprocessed_events"], "artifacts": fingerprints}
 
 
-def _terminal_evidence(source, cache, page_id, config):
+def _terminal_evidence(source, cache, page_id, config, outcome_policy=OUTCOME_POLICY):
     """Reclassify immutable raw evidence; report text is never a decision input."""
     request_data = corpus._input_bytes(source.parent / "requests.jsonl")
     requests = collection._requests(request_data)
@@ -279,7 +288,7 @@ def _terminal_evidence(source, cache, page_id, config):
             or record.get("user_agent") != snapshot["user_agent"] or "network_details" in record):
         raise AssemblyError("Terminal collection/cache provenance mismatch")
     try:
-        collection.article_outcome(snapshot, requests[0], "en", config["cutoff"])
+        collection.article_outcome(snapshot, requests[0], "en", config["cutoff"], outcome_policy=outcome_policy)
     except collection.TerminalArticleOutcome as outcome:
         # Reconstruct the native producer's partial metadata at its failure
         # boundary. Missing pages have no page/revision metadata; revision-less
@@ -299,7 +308,7 @@ def _terminal_evidence(source, cache, page_id, config):
         payload = collection._json_object(snapshot["response_body"], "Verified terminal response")["query"]
         page = payload["pages"][0]
         revision = next(iter(page.get("revisions", [])), None)
-        return {"schema_version": OUTCOME_POLICY, "page_id": page_id, "cutoff": config["cutoff"],
+        return {"schema_version": outcome_policy, "page_id": page_id, "cutoff": config["cutoff"],
             "endpoint": discovery.ENDPOINT, "outcome": outcome.status, "reason": outcome.reason,
             "request": snapshot["request"], "retrieved_at": snapshot["retrieved_at"],
             "title": page.get("title"), "license": payload["rightsinfo"],
@@ -309,10 +318,13 @@ def _terminal_evidence(source, cache, page_id, config):
     raise AssemblyError("Incomplete collection is not verified terminal unavailability")
 
 
-def _terminal_entry(source, cache, page_id, config, key, action):
-    evidence = _terminal_evidence(source, cache, page_id, config)
+def _terminal_entry(source, cache, page_id, config, key, action, outcome_policy=OUTCOME_POLICY):
     outcome_path = source.parent / "outcome.json"
-    if corpus._input_bytes(outcome_path) != corpus._json_bytes(evidence):
+    data = corpus._input_bytes(outcome_path)
+    if collection._json_object(data, "Terminal outcome").get("schema_version") != outcome_policy:
+        raise AssemblyError("Terminal store outcome policy mismatch; use a fresh store")
+    evidence = _terminal_evidence(source, cache, page_id, config, outcome_policy)
+    if data != corpus._json_bytes(evidence):
         raise AssemblyError("Terminal outcome differs from verified raw evidence")
     if any(p.exists() or p.is_symlink() for p in (source, Path(str(source) + ".manifest.json"))):
         raise AssemblyError("Terminal outcome conflicts with a collected document")
@@ -322,7 +334,8 @@ def _terminal_entry(source, cache, page_id, config, key, action):
             source.parent / "requests.jsonl", Path(str(source) + ".collection.json"), outcome_path)})}
 
 
-def _ensure_article(store, cache, page_id, config, imports, options, preprocessing_version=preprocessing.VERSION):
+def _ensure_article(store, cache, page_id, config, imports, options, preprocessing_version=preprocessing.VERSION,
+                    outcome_policy=OUTCOME_POLICY):
     key, directory, source, passages = _store_paths(store, page_id, config, preprocessing_version)
     collection_action, preprocessing_action = "reused", "reused"
     imported = imports.get(page_id)
@@ -341,11 +354,11 @@ def _ensure_article(store, cache, page_id, config, imports, options, preprocessi
                 # Replay the validated cache offline. Transient/cache/integrity
                 # failures cannot reach terminal publication.
                 try:
-                    evidence = _terminal_evidence(source, cache, page_id, config)
+                    evidence = _terminal_evidence(source, cache, page_id, config, outcome_policy)
                 except (ValueError, OSError) as error:
                     raise AssemblyError(f"Page {page_id}: incomplete collection; inspect {source}.collection.json: {error}") from error
                 corpus._publish(directory / "outcome.json", corpus._json_bytes(evidence))
-                return None, _terminal_entry(source, cache, page_id, config, key, "new")
+                return None, _terminal_entry(source, cache, page_id, config, key, "new", outcome_policy)
             collection_action = "new"
         else:
             document, metadata, fingerprints, original_cache, _, _ = imported
@@ -363,9 +376,9 @@ def _ensure_article(store, cache, page_id, config, imports, options, preprocessi
     if (directory / "outcome.json").exists() or (directory / "outcome.json").is_symlink():
         if imported is not None:
             raise AssemblyError("Archive conflicts with an immutable terminal article outcome")
-        return None, _terminal_entry(source, cache, page_id, config, key, "reused")
+        return None, _terminal_entry(source, cache, page_id, config, key, "reused", outcome_policy)
     # Validate even an interrupted/corrupted slot before generating anything else.
-    document, _ = _stored_snapshot(source, cache, page_id, config)
+    document, _ = _stored_snapshot(source, cache, page_id, config, outcome_policy)
     if imported is not None and imported[0] != document:
         raise AssemblyError("Reuse source conflicts with the immutable stored article")
     pp_files = [passages, Path(str(passages) + ".manifest.json"), Path(str(passages) + ".diagnostics.jsonl")]
@@ -378,7 +391,7 @@ def _ensure_article(store, cache, page_id, config, imports, options, preprocessi
         preprocessing.preprocess_corpus(corpus_path=source, output_path=passages, cache_dir=cache,
             chunk_words=config["chunk_words"], overlap_words=config["overlap_words"], preprocessing_version=preprocessing_version)
         preprocessing_action = "new"
-    bundle = _article(source, passages, cache, page_id, config, preprocessing_version)
+    bundle = _article(source, passages, cache, page_id, config, preprocessing_version, outcome_policy)
     return bundle, _entry(page_id, key, passages, bundle, collection_action, preprocessing_action)
 
 
@@ -402,10 +415,10 @@ def _availability(records, entries):
 
 
 def _manifest(output, discovery_manifest, discovery_inputs, config, entries, allow_network, implementations, availability,
-              preprocessing_version=preprocessing.VERSION):
+              preprocessing_version=preprocessing.VERSION, outcome_policy=OUTCOME_POLICY):
     collected = [e for e in entries if e["outcome"] in ("usable", "zero_passages")]
     return {"schema_version": VERSION, "status": "complete", "configuration": config,
-        "outcome_policy": OUTCOME_POLICY, "duplicate_content_policy": corpus.ASSEMBLY_DUPLICATE_POLICY,
+        "outcome_policy": outcome_policy, "duplicate_content_policy": corpus.ASSEMBLY_DUPLICATE_POLICY,
         "discovery_policy": discovery_manifest["schema_version"], "discovery_inputs": discovery_inputs,
         "discovery_cutoff": (discovery_manifest.get("historical_revision_cutoff")
                              or discovery_manifest["configuration"]["historical_cutoff"]),
@@ -435,8 +448,9 @@ def _manifest(output, discovery_manifest, discovery_inputs, config, entries, all
 def assemble(*, discovery_path, discovery_cache_dir, output_dir, cutoff=None, store_dir=None,
              revision_cache_dir=None, reuse_snapshots=(), chunk_words=200, overlap_words=40,
               revalidate_cutoff=False, allow_network=False, user_agent=None, request_delay=1.0,
-              preprocessing_version=preprocessing.VERSION):
+              preprocessing_version=preprocessing.VERSION, outcome_policy=OUTCOME_POLICY):
     """Build a fresh assembly; reuse immutable per-article slots and explicit archives."""
+    collection.validate_outcome_policy(outcome_policy)
     output = Path(output_dir)
     store = Path(store_dir) if store_dir is not None else output.parent / "wikipedia_articles"
     cache = Path(revision_cache_dir) if revision_cache_dir is not None else store / "cache"
@@ -450,7 +464,7 @@ def assemble(*, discovery_path, discovery_cache_dir, output_dir, cutoff=None, st
     records, inventory, discovery_manifest, discovery_inputs = _discovery(discovery_path, discovery_cache_dir)
     config = _configuration(discovery_manifest, cutoff, revalidate_cutoff, chunk_words, overlap_words)
     preprocessing._configuration(chunk_words, overlap_words, preprocessing_version=preprocessing_version)
-    imports = _imports(reuse_snapshots, config, preprocessing_version)
+    imports = _imports(reuse_snapshots, config, preprocessing_version, outcome_policy)
     output.mkdir()
     entries, bundles = [], []
     current_page = None
@@ -459,7 +473,8 @@ def assemble(*, discovery_path, discovery_cache_dir, output_dir, cutoff=None, st
         cache.mkdir(parents=True, exist_ok=True)
         for article in inventory:
             current_page = article["page_id"]
-            bundle, entry = _ensure_article(store, cache, current_page, config, imports, options, preprocessing_version)
+            bundle, entry = _ensure_article(store, cache, current_page, config, imports, options, preprocessing_version,
+                outcome_policy)
             if bundle is not None:
                 bundles.append(bundle)
             entries.append(entry)
@@ -481,18 +496,19 @@ def assemble(*, discovery_path, discovery_cache_dir, output_dir, cutoff=None, st
         for entry in entries:
             key, directory, source, passages = _store_paths(store, entry["page_id"], config, preprocessing_version)
             if entry["outcome"] in ("unavailable", "excluded"):
-                expected = _terminal_entry(source, cache, entry["page_id"], config, key, entry["collection_action"])
+                expected = _terminal_entry(source, cache, entry["page_id"], config, key, entry["collection_action"], outcome_policy)
             else:
-                checked = _article(source, passages, cache, entry["page_id"], config, preprocessing_version)
+                checked = _article(source, passages, cache, entry["page_id"], config, preprocessing_version, outcome_policy)
                 expected = _entry(entry["page_id"], key, passages, checked, entry["collection_action"], entry["preprocessing_action"])
             if expected != entry:
                 raise AssemblyError("Stored article changed during assembly")
         manifest = _manifest(output, discovery_manifest, discovery_inputs, config, entries, allow_network, _code_hashes(), availability,
-            preprocessing_version)
+            preprocessing_version, outcome_policy)
         corpus._publish(output / "manifest.json", corpus._json_bytes(manifest))
         return manifest
     except (ValueError, OSError, KeyboardInterrupt) as error:
         corpus._publish(output / "failure.json", corpus._json_bytes({"schema_version": VERSION,
+            "outcome_policy": outcome_policy,
             "status": "interrupted" if isinstance(error, KeyboardInterrupt) else "incomplete",
             "page_id": current_page, "error": str(error) or type(error).__name__, "configuration": config,
             "discovery_inputs": discovery_inputs, "completed_articles": entries}))
@@ -508,6 +524,7 @@ def load_assembly(output_dir, *, discovery_path, discovery_cache_dir, store_dir=
     manifest = collection._json_object(data, "Assembly manifest")
     if manifest.get("schema_version") != VERSION or manifest.get("status") != "complete":
         raise AssemblyError("Unsupported or incomplete assembly version")
+    outcome_policy = collection.validate_outcome_policy(manifest.get("outcome_policy"))
     implementations = manifest.get("implementation_sha256")
     if (not isinstance(implementations, dict) or set(implementations) != set(_code_hashes())
             or any(not validation._hash(v) for v in implementations.values()) or type(manifest.get("allow_network")) is not bool):
@@ -532,11 +549,11 @@ def load_assembly(output_dir, *, discovery_path, discovery_cache_dir, store_dir=
         if directory.is_symlink():
             raise AssemblyError("Article-store slots must not be symlinked directories")
         if entry.get("outcome") in ("unavailable", "excluded"):
-            expected = _terminal_entry(source, cache, article["page_id"], config, key, entry["collection_action"])
+            expected = _terminal_entry(source, cache, article["page_id"], config, key, entry["collection_action"], outcome_policy)
         else:
             if entry["preprocessing_action"] == "not_applicable":
                 raise AssemblyError("Collected article must record preprocessing")
-            bundle = _article(source, passages, cache, article["page_id"], config, preprocessing_version)
+            bundle = _article(source, passages, cache, article["page_id"], config, preprocessing_version, outcome_policy)
             expected = _entry(article["page_id"], key, passages, bundle, entry["collection_action"], entry["preprocessing_action"])
             bundles.append(bundle)
         if corpus._json_bytes(entry) != corpus._json_bytes(expected):
@@ -573,7 +590,7 @@ def load_assembly(output_dir, *, discovery_path, discovery_cache_dir, store_dir=
         if corpus._input_bytes(output / filename) != expected:
             raise AssemblyError(f"Assembly content/association mismatch: {filename}")
     if data != corpus._json_bytes(_manifest(output, original, inputs, config, entries, manifest["allow_network"], implementations, availability,
-            preprocessing_version)):
+            preprocessing_version, outcome_policy)):
         raise AssemblyError("Incomplete, incompatible or fingerprint-mismatched assembly")
     return rows, manifest
 
@@ -591,6 +608,8 @@ def main(argv=None):
     parser.add_argument("--chunk-words", type=int, default=200)
     parser.add_argument("--overlap-words", type=int, default=40)
     parser.add_argument("--preprocessing-version", choices=preprocessing.SUPPORTED_VERSIONS, default=preprocessing.VERSION)
+    parser.add_argument("--outcome-policy", choices=collection.SUPPORTED_OUTCOME_POLICIES, default=OUTCOME_POLICY,
+                        help="Availability contract; v1 remains the default")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--offline-only", action="store_true", help="Default; cache misses fail")
     modes.add_argument("--allow-network", action="store_true", help="Explicitly permit revision API cache misses")
@@ -603,6 +622,7 @@ def main(argv=None):
             output_dir=args.output_dir, cutoff=args.cutoff, store_dir=args.store_dir, revision_cache_dir=args.revision_cache_dir,
             reuse_snapshots=args.reuse_snapshot, chunk_words=args.chunk_words, overlap_words=args.overlap_words,
             revalidate_cutoff=args.revalidate_cutoff, allow_network=args.allow_network, preprocessing_version=args.preprocessing_version,
+            outcome_policy=args.outcome_policy,
             user_agent=args.user_agent, request_delay=args.request_delay)
     except (ValueError, OSError) as error:
         parser.exit(2, f"Corpus assembly failed: {error}\n")

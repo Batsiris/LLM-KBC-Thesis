@@ -92,6 +92,25 @@ unsupported content formats, API warnings, malformed responses and unexpected
 page identity substitutions fail explicitly. No search result or alternative
 article is silently selected.
 
+The standalone collector and its `wikipedia-revision-source-v1` policy are unchanged.
+Assembly can explicitly opt into `historical-evidence-availability-v2` through
+`--outcome-policy`: a validated main slot with `contentmodel: "wikitext"`, actual
+boolean `texthidden: true`, absent `content`, and absent or `text/x-wiki`
+`contentformat` becomes `unavailable/hidden_revision_content`. The native collection
+report remains incomplete and its original partial metadata is verified; assembly
+records a separate cache-bound terminal outcome with no fabricated document or
+passages. The complete contract, provenance and fresh-store recovery procedure
+are in [assembly availability V2](rag_corpus_assembly.md#explicit-hidden-revision-availability-v2).
+
+V1 availability remains the default. V2 rejects hidden-plus-present content,
+non-boolean hidden flags and unsupported marker placements, even when the unchanged
+standalone document producer can materialize visible text. Missing content without
+an explicit valid hidden marker remains an execution failure. All identity, cutoff,
+attribution and continuation checks still apply; no older/current revision fallback,
+pagination, automatic retries or cache refresh is introduced. Hiding describes
+accessibility at acquisition time, not historical factual validity or the time the
+revision became hidden. Acquisition timestamps and original cached bytes are retained.
+
 For current collection, the API's
 [normalization/redirect mappings](https://www.mediawiki.org/wiki/API:Query#Resolving_redirects)
 are retained with original requests and final page identities. Redirect targets

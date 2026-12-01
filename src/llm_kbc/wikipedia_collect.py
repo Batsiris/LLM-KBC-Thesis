@@ -21,6 +21,9 @@ from . import evidence_corpus as corpus
 
 
 POLICY_VERSION = "wikipedia-revision-source-v1"
+OUTCOME_POLICY_V1 = "historical-evidence-availability-v1"
+OUTCOME_POLICY_V2 = "historical-evidence-availability-v2"
+SUPPORTED_OUTCOME_POLICIES = (OUTCOME_POLICY_V1, OUTCOME_POLICY_V2)
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 
 
@@ -49,13 +52,21 @@ class TerminalArticleOutcome(CollectionError):
         self.reason = reason
 
 
-def article_outcome(snapshot, request, language, cutoff):
+def validate_outcome_policy(policy):
+    """Select an explicit availability contract without changing acquisition."""
+    if not isinstance(policy, str) or policy not in SUPPORTED_OUTCOME_POLICIES:
+        raise CollectionError("Unsupported historical evidence outcome policy")
+    return policy
+
+
+def article_outcome(snapshot, request, language, cutoff, *, outcome_policy=OUTCOME_POLICY_V1):
     """Classify a validated revision response, without guessing from error text.
 
     Callers must first validate the immutable envelope using _snapshot(). Missing
     fields are errors, except absent revisions (MediaWiki's no-revision outcome).
     Current redirects are not accepted as historical identity mappings.
     """
+    validate_outcome_policy(outcome_policy)
     payload = _json_object(snapshot["response_body"], "API response")
     if "error" in payload or "warnings" in payload:
         raise CollectionError("API errors/warnings are not terminal evidence outcomes")
@@ -78,6 +89,8 @@ def article_outcome(snapshot, request, language, cutoff):
         if not isinstance(pages, list) or len(pages) != 1 or not isinstance(pages[0], dict):
             raise CollectionError("Require exactly one page outcome")
         page = pages[0]
+        if outcome_policy == OUTCOME_POLICY_V2 and any("texthidden" in value for value in (payload, query, page)):
+            raise CollectionError("Unsupported hidden marker placement; require the main slot")
         for flag in ("missing", "invalid", "redirect"):
             if flag in page and page[flag] is not True:
                 raise CollectionError(f"Malformed formatversion-2 {flag} flag")
@@ -136,7 +149,23 @@ def article_outcome(snapshot, request, language, cutoff):
         if cutoff is not None and _timestamp(revision["timestamp"]) > _timestamp(cutoff):
             raise CollectionError("Returned revision is newer than cutoff")
         _timestamp(revision["timestamp"])
-        slot = revision["slots"]["main"]
+        slots = revision["slots"]
+        slot = slots["main"]
+        if outcome_policy == OUTCOME_POLICY_V2:
+            if any("texthidden" in value for value in (revision, slots)):
+                raise CollectionError("Unsupported hidden marker placement; require the main slot")
+            if not isinstance(slot, dict):
+                raise CollectionError("Malformed main revision slot")
+            if "texthidden" in slot:
+                if type(slot["texthidden"]) is not bool:
+                    raise CollectionError("Main-slot texthidden must be a boolean")
+                if slot["texthidden"]:
+                    if "content" in slot or "*" in slot:
+                        raise CollectionError("Hidden revision contradicts present source content")
+                    if (slot.get("contentmodel") != "wikitext"
+                            or "contentformat" in slot and slot["contentformat"] != "text/x-wiki"):
+                        raise CollectionError("Invalid hidden revision content model/format")
+                    raise TerminalArticleOutcome("unavailable", "hidden_revision_content")
         if not isinstance(slot, dict) or any(not isinstance(slot.get(k), str)
                 or not slot[k].strip() for k in ("contentmodel", "contentformat")):
             raise CollectionError("Incomplete revision content metadata")

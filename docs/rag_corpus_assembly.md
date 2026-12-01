@@ -176,7 +176,8 @@ snapshot when comparing retrieval algorithms; no such retriever is implemented h
 
 ## Versioned outcomes and completion
 
-The outcome policy is `historical-evidence-availability-v1`. Every selected
+The default outcome policy is `historical-evidence-availability-v1`; its semantics
+remain unchanged. Explicit V2 opt-in is described below. Under V1, every selected
 unique page has exactly one outcome:
 
 | Outcome | Reason / evidence | Behavior |
@@ -239,6 +240,101 @@ can complete with an empty corpus and no parser invocation. Missing offline
 caches, transient HTTP/rate limits, malformed responses, corruption or inconsistent
 provenance remain incomplete executions, never terminal absence. No completed
 assembly manifest is published for them.
+
+## Explicit hidden-revision availability V2
+
+Opt in through `assemble(..., outcome_policy="historical-evidence-availability-v2")`
+or `--outcome-policy historical-evidence-availability-v2`. V1 remains the Python/CLI
+default. The container stays `rag-corpus-assembly-v2`, acquisition stays
+`wikipedia-revision-source-v1`, and API parameters, cache keys/envelopes and
+preprocessing policies are unchanged. Unknown policy values fail before publication.
+Readers select the contract from the manifest's existing `outcome_policy` field;
+terminal `outcome.json` records that same policy in `schema_version`. Archived V1
+artifacts are reconstructed with V1, preserving their recorded implementation hashes.
+No archive is upgraded or relabelled.
+
+V2 adds `outcome: unavailable`, `reason: hidden_revision_content` only when all
+existing request/cache, page identity, namespace/language, attribution, revision,
+timestamp, cutoff and continuation checks pass, and the main slot has:
+
+```json
+{"contentmodel": "wikitext", "texthidden": true}
+```
+
+An optional `contentformat` must be exactly `text/x-wiki`. The `content` field must
+be absent. A valid returned revision may retain valid revision continuation tokens;
+they are never followed. This is accessibility of the selected revision **at
+acquisition time**, not evidence that it was hidden at the historical cutoff or
+that any historical fact was false or absent. No older/current revision is substituted.
+
+V2 rejects non-boolean hidden flags, incompatible/missing models, invalid present
+formats, or any `content` field alongside `texthidden: true` (including empty/null
+content). A legacy `*` content field also contradicts the hidden shape. The marker
+is supported only in `slots.main`; its presence at an outer response/query/page/
+revision/slots level is rejected. Other marker names do not establish hidden
+content. An absent marker or boolean `false` follows ordinary validation; missing
+content without explicit valid hiding remains an execution failure.
+
+The same structured classifier validates fresh/cache-backed successful native
+collections, store reuse, explicit imports, terminal reconstruction and completed
+assembly loading. Consequently a contradictory visible payload cannot bypass V2
+merely because the unchanged standalone collector materialized a document. V1
+retains its legacy classification, including not interpreting these hidden flags.
+
+The native collector still reports the supported hidden shape as incomplete.
+Assembly retains that report, reconstructs its exact partial metadata through
+the unchanged `_document()` producer, and binds the terminal decision to original
+cache bytes, acquisition timestamp, request, page/revision identity, attribution
+and raw-response hash. No source text, document ID, content hash or passages are
+invented. The article remains in the selected inventory and every query association,
+with no eligible documents/passages. Existing query availability statuses and
+aggregate count identities remain unchanged. Failure diagnostics record the
+selected outcome policy; only fully validated runs publish `manifest.json`.
+
+### Recovery across availability policies
+
+Use a new output and a separately named store when switching policies. Terminal
+store records from the other policy are rejected explicitly, even if the reason
+exists in both policies. Ordinary source/passages can be reused under V2 after
+complete integrity and V2 classification checks; their original IDs and acquisition
+timestamps remain intact. Do not copy an incomplete slot into the active store:
+existing-slot handling deliberately does not resume incomplete collection.
+
+Preserve the failed output, all original store slots, native reports and raw caches.
+Validate the completed prefix against discovery order and the recorded artifact
+hashes; file presence or the failure report alone is insufficient. A fresh store
+may be populated with byte-preserving copies of verified ordinary slots, retaining
+the same store keys, or with explicit `--reuse-snapshot CORPUS PASSAGES CACHE`
+imports. Imports recompose manifests; terminal-only slots are not importable
+documents. Reconstruct prior V1 terminal outcomes and the failed hidden article
+from their original caches in fresh V2 slots. Never edit old outcome files.
+
+Prefer a separately named, byte-verified copy of the complete original revision
+cache to preserve its immutable archive. Matching requests reuse identical keys,
+envelopes, timestamps and response bytes without HTTP or request delay. Before a
+full recovery, check cache coverage without invoking collection on misses: a failed
+offline collection creates an incomplete slot and requires another fresh recovery.
+The number of cached files alone does not establish selected-article coverage.
+
+Example after cache coverage and recovery-store preparation have been validated:
+
+```bash
+python -m llm_kbc.rag_corpus_assembly \
+  --discovery "$DISCOVERY" --discovery-cache-dir "$DISCOVERY_CACHE" \
+  --output-dir "$NEW_ASSEMBLY" --store-dir "$NEW_STORE" \
+  --revision-cache-dir "$RECOVERY_CACHE" \
+  --cutoff 2026-07-01T00:00:00Z --chunk-words 200 --overlap-words 40 \
+  --preprocessing-version wikipedia-preprocessing-v2 \
+  --outcome-policy historical-evidence-availability-v2 --offline-only
+```
+
+This command requires complete matching cache coverage. Live cache misses require
+a separately approved `--allow-network` invocation with an informative User-Agent;
+there are no retries, pagination, silent cache refresh or hidden-content recovery.
+Cold versus warm operational counters may differ; identical reuse plans replay
+byte-identically. Reclassification and implementation changes legitimately change
+new manifest hashes. Preserve the policy and code revision in the experiment record
+and give every model the same completed evidence snapshot.
 
 ## Query-level availability
 

@@ -1119,3 +1119,437 @@ def test_valid_revision_continuation_preserves_offline_cold_warm_reproducibility
     replay_args = {**args, "output_dir": env["root"] / "replay"}
     assert assembly.assemble(**replay_args) == warm
     assert (warm_args["output_dir"] / "manifest.json").read_bytes() == (replay_args["output_dir"] / "manifest.json").read_bytes()
+
+
+def hidden_main(page, **extra):
+    page["revisions"][0]["slots"]["main"] = {"contentmodel": "wikitext", "texthidden": True, **extra}
+
+
+@pytest.mark.parametrize("discovery_version", ["v1", "v2"])
+@pytest.mark.parametrize("contentformat", [False, True])
+@pytest.mark.parametrize("continuation", [False, True])
+def test_availability_v2_hidden_completion_replay_and_provenance(environment, monkeypatch, discovery_version, contentformat, continuation):
+    env = environment
+    args = arguments(env, env["discover"](discovery_version))
+    env["seed"]()
+    def hidden(page):
+        hidden_main(page, **({"contentformat": "text/x-wiki"} if contentformat else {}))
+    change_cached_pages(env, hidden)
+    if continuation:
+        for path in env["revision_cache"].iterdir():
+            envelope = json.loads(path.read_bytes()); payload = json.loads(envelope["response_body"])
+            payload["continue"] = CONTINUATION
+            data = corpus._json_bytes(payload)
+            envelope.update(response_body=data.decode(), response_sha256=corpus._sha256(data))
+            path.write_bytes(corpus._json_bytes(envelope))
+    frozen = {p: p.read_bytes() for p in env["revision_cache"].iterdir()}
+    monkeypatch.setattr(collection, "_fetch", lambda *a, **k: pytest.fail("Cached article fetched"))
+    result = assembly.assemble(**args, outcome_policy=collection.OUTCOME_POLICY_V2)
+    assert complete(args) == result
+    assert result["outcome_policy"] == collection.OUTCOME_POLICY_V2
+    assert result["schema_version"] == "rag-corpus-assembly-v2"
+    assert result["collector_policy"] == "wikipedia-revision-source-v1"
+    assert result["article_count"] == 2 and result["usable_articles"] == result["terminal_unavailable_articles"] == 1
+    terminal = result["articles"][1]
+    assert terminal["outcome"] == "unavailable" and terminal["reason"] == "hidden_revision_content"
+    assert terminal["preprocessing_action"] == "not_applicable" and terminal["passage_count"] == 0
+    assert "document" not in terminal
+    evidence = terminal["outcome_evidence"]
+    assert evidence["schema_version"] == collection.OUTCOME_POLICY_V2
+    assert evidence["revision_id"] == "102" and evidence["revision_timestamp"] == "2026-06-01T00:00:00Z"
+    report = json.loads((args["store_dir"] / terminal["store_key"] / "corpus.jsonl.collection.json").read_bytes())
+    assert report["status"] == "incomplete" and report["records"][0]["cutoff_satisfied"] is True
+    assert evidence["retrieved_at"] == report["records"][0]["retrieved_at"]
+    assert evidence["cache"] == report["records"][0]["cache"]
+    for label in ("warm", "repeat"):
+        warm_args = {**args, "output_dir": env["root"] / label}
+        warm = assembly.assemble(**warm_args, outcome_policy=collection.OUTCOME_POLICY_V2)
+        assert complete(warm_args) == warm and warm["reused_terminal_articles"] == 1
+        assert warm["outputs"] == result["outputs"]
+    assert (env["root"] / "warm/manifest.json").read_bytes() == (env["root"] / "repeat/manifest.json").read_bytes()
+    assert all(p.read_bytes() == data for p, data in frozen.items())
+    before = {p: p.read_bytes() for p in args["output_dir"].iterdir()}
+    with pytest.raises(ValueError, match="no clobber"):
+        assembly.assemble(**args, outcome_policy=collection.OUTCOME_POLICY_V2)
+    assert all(p.read_bytes() == data for p, data in before.items())
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("flag", [True, "true", 1, None, [], {}])
+def test_availability_v2_rejects_successful_native_collection_bypass(environment, monkeypatch, cached, flag):
+    env = environment
+    args = arguments(env)
+    env["seed"]((1,))
+    original = collection._fetch
+    def response(*a, **kw):
+        snapshot = original(*a, **kw)
+        payload = json.loads(snapshot["response_body"])
+        payload["query"]["pages"][0]["revisions"][0]["slots"]["main"]["texthidden"] = flag
+        body = corpus._json_bytes(payload)
+        return {**snapshot, "response_body": body.decode(), "response_sha256": corpus._sha256(body)}
+    monkeypatch.setattr(collection, "_fetch", response)
+    if cached:
+        env["seed"]((2,))
+        monkeypatch.setattr(collection, "_fetch", lambda *a, **kw: pytest.fail("Cached response refetched"))
+    with pytest.raises(ValueError, match="[Hh]idden|texthidden"):
+        assembly.assemble(**args, outcome_policy=collection.OUTCOME_POLICY_V2,
+            allow_network=not cached, user_agent=UA if not cached else None)
+    assert not (args["output_dir"] / "manifest.json").exists()
+    failure = json.loads((args["output_dir"] / "failure.json").read_bytes())
+    assert failure["outcome_policy"] == collection.OUTCOME_POLICY_V2
+    _, slot, source, passages = assembly._store_paths(args["store_dir"], 2, failure["configuration"])
+    # Native collector is intentionally unchanged and really published a document.
+    assert source.exists()
+    assert json.loads(Path(str(source) + ".collection.json").read_bytes())["status"] == "complete"
+    assert not passages.exists() and not (slot / "outcome.json").exists()
+
+
+@pytest.mark.parametrize("path", ["store", "import", "reader"])
+@pytest.mark.parametrize("flag", [True, "true", 1, None])
+def test_availability_v2_rejects_legacy_success_bypass_in_every_reader(environment, path, flag):
+    env = environment
+    args = arguments(env)
+    env["seed"]()
+    change_cached_pages(env, lambda p: p["revisions"][0]["slots"]["main"].update(texthidden=flag))
+    old = assembly.assemble(**args)
+    assert complete(args) == old and old["outcome_policy"] == collection.OUTCOME_POLICY_V1
+    frozen = {p: p.read_bytes() for p in args["store_dir"].rglob("*") if p.is_file()}
+    if path == "reader":
+        manifest_path = args["output_dir"] / "manifest.json"
+        data = json.loads(manifest_path.read_bytes())
+        data["outcome_policy"] = collection.OUTCOME_POLICY_V2
+        manifest_path.write_bytes(corpus._json_bytes(data))
+        rehash_aggregate(args["output_dir"], args["store_dir"])
+        with pytest.raises(ValueError, match="[Hh]idden|texthidden"):
+            complete(args)
+    else:
+        target = {**args, "output_dir": env["root"] / "v2"}
+        options = {}
+        if path == "import":
+            target["store_dir"] = env["root"] / "fresh"
+            entry = old["articles"][1]
+            slot = args["store_dir"] / entry["store_key"]
+            options["reuse_snapshots"] = [(slot / "corpus.jsonl", slot / entry["passages_file"], env["revision_cache"])]
+        with pytest.raises(ValueError, match="[Hh]idden|texthidden"):
+            assembly.assemble(**target, **options, outcome_policy=collection.OUTCOME_POLICY_V2)
+        assert not (target["output_dir"] / "manifest.json").exists()
+        if path == "import":
+            assert not target["output_dir"].exists() and not target["store_dir"].exists()
+    assert all(p.read_bytes() == data for p, data in frozen.items())
+
+
+@pytest.mark.parametrize("policy", [None, "", "unknown", True, [], {}])
+def test_availability_v2_unknown_policy_rejected_by_producer_reader_and_cli(environment, policy):
+    args = arguments(environment)
+    with pytest.raises(ValueError, match="outcome policy"):
+        assembly.assemble(**args, outcome_policy=policy)
+    assert not args["output_dir"].exists() and not args["store_dir"].exists()
+    environment["seed"]()
+    assembly.assemble(**args)
+    path = args["output_dir"] / "manifest.json"
+    manifest = json.loads(path.read_bytes()); manifest["outcome_policy"] = policy
+    path.write_bytes(corpus._json_bytes(manifest))
+    with pytest.raises(ValueError, match="outcome policy"):
+        complete(args)
+    with pytest.raises(SystemExit) as error:
+        assembly.main(["--discovery", "unused", "--discovery-cache-dir", "unused", "--output-dir", "unused",
+            "--outcome-policy", "unknown"])
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("first_policy,second_policy", [
+    (collection.OUTCOME_POLICY_V1, collection.OUTCOME_POLICY_V2),
+    (collection.OUTCOME_POLICY_V2, collection.OUTCOME_POLICY_V1)])
+def test_availability_v2_cross_policy_terminal_store_fails_explicitly(environment, first_policy, second_policy):
+    env = environment
+    args = arguments(env)
+    env["seed"]()
+    change_cached_pages(env, lambda p: p.pop("revisions"))
+    assembly.assemble(**args, outcome_policy=first_policy)
+    frozen = {p: p.read_bytes() for p in args["store_dir"].rglob("*") if p.is_file()}
+    target = {**args, "output_dir": env["root"] / "other_policy"}
+    with pytest.raises(ValueError, match="Terminal store outcome policy mismatch"):
+        assembly.assemble(**target, outcome_policy=second_policy)
+    assert not (target["output_dir"] / "manifest.json").exists()
+    assert all(p.read_bytes() == data for p, data in frozen.items())
+
+
+@pytest.mark.parametrize("damage", ["report_page", "report_revision", "report_time", "report_cutoff", "report_title",
+    "report_null", "report_missing", "evidence_reason", "evidence_policy", "manifest_policy", "cache_false",
+    "cache_nonboolean", "cache_content", "cache_revision", "cache_continuation"])
+def test_availability_v2_rehashed_terminal_mutations_fail_semantically(environment, damage):
+    env = environment
+    args = arguments(env)
+    env["seed"]()
+    change_cached_pages(env, hidden_main)
+    result = assembly.assemble(**args, outcome_policy=collection.OUTCOME_POLICY_V2)
+    manifest_path = args["output_dir"] / "manifest.json"
+    entry = result["articles"][1]
+    slot = args["store_dir"] / entry["store_key"]
+    report_path = slot / "corpus.jsonl.collection.json"
+    report = json.loads(report_path.read_bytes())
+    record = report["records"][0]
+    outcome_path = slot / "outcome.json"
+    outcome = json.loads(outcome_path.read_bytes())
+    if damage.startswith("report_"):
+        fields = {"report_page": ("page_id", 999), "report_revision": ("revision_id", "999"),
+            "report_time": ("revision_timestamp", "2026-05-01T00:00:00Z"), "report_cutoff": ("cutoff_satisfied", False),
+            "report_title": ("title", "Changed"), "report_null": ("revision_id", None)}
+        if damage == "report_missing":
+            record.pop("revision_timestamp")
+        else:
+            key, value = fields[damage]; record[key] = value
+    elif damage.startswith("cache_"):
+        cache_path = env["revision_cache"] / (record["cache"]["key"] + ".json")
+        envelope = json.loads(cache_path.read_bytes())
+        body = json.loads(envelope["response_body"])
+        revision = body["query"]["pages"][0]["revisions"][0]
+        main = revision["slots"]["main"]
+        if damage == "cache_false": main["texthidden"] = False
+        elif damage == "cache_nonboolean": main["texthidden"] = 1
+        elif damage == "cache_content": main["content"] = "contradiction"
+        elif damage == "cache_revision": revision["revid"] = 999
+        else: body["continue"] = {"continue": "||", "rvcontinue": None}
+        raw = corpus._json_bytes(body)
+        envelope.update(response_body=raw.decode(), response_sha256=corpus._sha256(raw))
+        data = corpus._json_bytes(envelope); cache_path.write_bytes(data)
+        record["cache"]["sha256"] = corpus._sha256(data)
+        outcome["cache"]["sha256"] = corpus._sha256(data)
+        outcome["response_sha256"] = envelope["response_sha256"]
+    elif damage == "evidence_reason":
+        outcome["reason"] = "missing_page"; entry["reason"] = "missing_page"
+        availability = args["output_dir"] / "query_availability.jsonl"
+        rows = [json.loads(line) for line in availability.read_bytes().splitlines()]
+        for row in rows:
+            for article in row["article_outcomes"]:
+                if article["page_id"] == entry["page_id"]:
+                    article["reason"] = "missing_page"
+        write(availability, rows)
+    elif damage == "evidence_policy": outcome["schema_version"] = collection.OUTCOME_POLICY_V1
+    else:
+        result["outcome_policy"] = collection.OUTCOME_POLICY_V1
+        outcome["schema_version"] = collection.OUTCOME_POLICY_V1
+    report_path.write_bytes(corpus._json_bytes(report))
+    outcome_path.write_bytes(corpus._json_bytes(outcome))
+    entry["outcome_evidence"] = outcome
+    manifest_path.write_bytes(corpus._json_bytes(result))
+    # Refresh the store fingerprints, aggregate source references and every
+    # dependent output hash, not merely the immediate mutated file's checksum.
+    rehash_aggregate(args["output_dir"], args["store_dir"])
+    with pytest.raises(ValueError):
+        complete(args)
+
+
+def test_availability_v2_ordinary_reuse_and_v1_default_explicit_compatibility(environment, monkeypatch):
+    env = environment
+    args = arguments(env)
+    env["seed"]()
+    old = assembly.assemble(**args)
+    assert old["outcome_policy"] == collection.OUTCOME_POLICY_V1 and complete(args) == old
+    explicit = {**args, "output_dir": env["root"] / "explicit_v1"}
+    assert assembly.assemble(**explicit, outcome_policy=collection.OUTCOME_POLICY_V1)["outputs"] == old["outputs"]
+    monkeypatch.setattr(collection, "collect_wikipedia", lambda **kw: pytest.fail("Valid store recollected"))
+    monkeypatch.setattr(preprocessing, "preprocess_corpus", lambda **kw: pytest.fail("Valid passages reprocessed"))
+    target = {**args, "output_dir": env["root"] / "v2"}
+    new = assembly.assemble(**target, outcome_policy=collection.OUTCOME_POLICY_V2)
+    assert complete(target) == new and complete(args) == old
+    assert new["reused_collected_articles"] == new["reused_preprocessed_articles"] == 2
+    assert [e["document"] for e in old["articles"]] == [e["document"] for e in new["articles"]]
+    assert (args["output_dir"] / "passages.jsonl").read_bytes() == (target["output_dir"] / "passages.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize("transform,status,reason", TERMINAL_CASES)
+def test_availability_v2_existing_terminal_reasons_remain_supported(environment, transform, status, reason):
+    args = arguments(environment)
+    environment["seed"]()
+    change_cached_pages(environment, transform)
+    result = assembly.assemble(**args, outcome_policy=collection.OUTCOME_POLICY_V2)
+    assert complete(args) == result
+    assert (result["articles"][1]["outcome"], result["articles"][1]["reason"]) == (status, reason)
+
+
+def test_availability_v2_reader_loads_artifacts_from_frozen_v1_assembly_producer(environment):
+    import subprocess
+    import types
+    env = environment
+    args = arguments(env)
+    env["seed"]()
+    change_cached_pages(env, lambda p: p.pop("revisions"))
+    code = subprocess.run(["git", "show", "3c96ca30d9586d5ec43622b2c1b77616575d6eb8:src/llm_kbc/rag_corpus_assembly.py"],
+        cwd=Path(__file__).parents[1], capture_output=True, check=True).stdout
+    folder = env["root"] / "archived_implementation"; folder.mkdir()
+    path = folder / "rag_corpus_assembly.py"; path.write_bytes(code)
+    old = types.ModuleType("llm_kbc._archived_assembly")
+    old.__package__ = "llm_kbc"; old.__file__ = str(path)
+    exec(compile(code, str(path), "exec"), old.__dict__)
+    produced = old.assemble(**args)
+    archive = {p: p.read_bytes() for directory in (args["output_dir"], args["store_dir"])
+        for p in directory.rglob("*") if p.is_file()}
+    assert produced["implementation_sha256"]["rag_corpus_assembly.py"] == corpus._sha256(code)
+    assert produced["implementation_sha256"]["rag_corpus_assembly.py"] != corpus._sha256(Path(assembly.__file__).read_bytes())
+    assert complete(args) == produced
+    assert all(p.read_bytes() == data for p, data in archive.items())
+
+
+def test_availability_v2_cli_opt_in_and_controlled_failure(environment, capsys):
+    env = environment
+    args = arguments(env)
+    env["seed"]()
+    change_cached_pages(env, hidden_main)
+    cli = ["--discovery", str(args["discovery_path"]), "--discovery-cache-dir", str(env["discovery_cache"]),
+        "--store-dir", str(args["store_dir"]), "--revision-cache-dir", str(env["revision_cache"])]
+    with pytest.raises(SystemExit) as failure:
+        assembly.main([*cli, "--output-dir", str(env["root"] / "v1")])
+    assert failure.value.code == 2 and "Corpus assembly failed" in capsys.readouterr().err
+    fresh = env["root"] / "fresh"
+    index = cli.index("--store-dir") + 1; cli[index] = str(fresh)
+    assert assembly.main([*cli, "--output-dir", str(env["root"] / "v2"),
+        "--outcome-policy", collection.OUTCOME_POLICY_V2]) == 0
+    assert "Queries: 3; articles: 2" in capsys.readouterr().out
+
+
+def test_availability_v2_malformed_hidden_flag_cli_fails_without_traceback(environment, capsys):
+    env = environment
+    args = arguments(env)
+    env["seed"]()
+    change_cached_pages(env, lambda p: hidden_main(p, texthidden=None))
+    with pytest.raises(SystemExit) as failure:
+        assembly.main(["--discovery", str(args["discovery_path"]), "--discovery-cache-dir", str(env["discovery_cache"]),
+            "--store-dir", str(args["store_dir"]), "--revision-cache-dir", str(env["revision_cache"]),
+            "--output-dir", str(args["output_dir"]), "--outcome-policy", collection.OUTCOME_POLICY_V2])
+    assert failure.value.code == 2
+    error = capsys.readouterr().err
+    assert "texthidden must be a boolean" in error and "Traceback" not in error
+    assert not (args["output_dir"] / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("damage", ["response", "request", "timestamp", "missing_cache", "native_cache_reference"])
+def test_availability_v2_hidden_cache_corruption_never_refreshes(environment, monkeypatch, damage):
+    env = environment
+    args = arguments(env)
+    env["seed"]()
+    change_cached_pages(env, hidden_main)
+    result = assembly.assemble(**args, outcome_policy=collection.OUTCOME_POLICY_V2)
+    entry = result["articles"][1]
+    cache_path = env["revision_cache"] / (entry["outcome_evidence"]["cache"]["key"] + ".json")
+    if damage == "missing_cache":
+        cache_path.unlink()
+    elif damage == "native_cache_reference":
+        path = args["store_dir"] / entry["store_key"] / "corpus.jsonl.collection.json"
+        data = json.loads(path.read_bytes()); data["records"][0]["cache"]["key"] = "0" * 64
+        path.write_bytes(corpus._json_bytes(data))
+    else:
+        data = json.loads(cache_path.read_bytes())
+        if damage == "response": data["response_body"] += " "
+        elif damage == "request": data["request"]["params"]["rvlimit"] = "2"
+        else: data["retrieved_at"] = "invalid"
+        raw = corpus._json_bytes(data); cache_path.write_bytes(raw)
+        # Refresh the outer envelope fingerprints so envelope/request checks,
+        # rather than merely the native report's old file hash, reject it.
+        report_path = args["store_dir"] / entry["store_key"] / "corpus.jsonl.collection.json"
+        report = json.loads(report_path.read_bytes()); report["records"][0]["cache"]["sha256"] = corpus._sha256(raw)
+        report_path.write_bytes(corpus._json_bytes(report))
+    rehash_aggregate(args["output_dir"], args["store_dir"])
+    monkeypatch.setattr(collection, "_fetch", lambda *a, **k: pytest.fail("Corrupted archive refreshed"))
+    with pytest.raises((ValueError, OSError)):
+        complete(args)
+    target = {**args, "output_dir": env["root"] / "retry"}
+    with pytest.raises((ValueError, OSError)):
+        assembly.assemble(**target, outcome_policy=collection.OUTCOME_POLICY_V2)
+    assert not (target["output_dir"] / "manifest.json").exists()
+
+
+def test_availability_v2_downstream_retrieval_and_context_validation(environment, monkeypatch):
+    from llm_kbc import rag_context as context
+    from test_rag_context import profiles
+    env = environment
+    args = arguments(env, env["discover"]("v1", ("Alpha", "Beta", "Missing")))
+    env["seed"]()
+    change_cached_pages(env, hidden_main)
+    assembled = assembly.assemble(**args, outcome_policy=collection.OUTCOME_POLICY_V2,
+        preprocessing_version=preprocessing.VERSION_V2)
+    upstream = {k: v for k, v in args.items() if k != "output_dir"}
+    upstream["assembly_dir"] = args["output_dir"]
+    pools, _ = retrieval.load_evidence_pools(**upstream)
+    assert len(pools) == 3 and [p.availability["candidate_page_ids"] for p in pools] == [[1], [2], []]
+    assert not pools[1].passages and not pools[1].documents
+    assert pools[1].availability["article_outcomes"] == [{"page_id": 2, "outcome": "unavailable", "reason": "hidden_revision_content"}]
+    ranked = env["root"] / "ranked.jsonl"
+    retrieval.retrieve(**upstream, output_path=ranked)
+    rows, _ = retrieval.load_retrieval(ranked, **upstream)
+    assert [r["status"] for r in rows] == ["retrieved", "no_usable_evidence", "unresolved_discovery"]
+    cfg = context.load_configuration(Path(__file__).parents[1] / "configs/rag_context_v1.json")
+    loaded = profiles(cfg)
+    monkeypatch.setattr(context, "load_tokenizers", lambda *a, **kw: loaded)
+    monkeypatch.setattr(context, "_assets", lambda p, cache: loaded[context._ROSTER.index(p["model"])].metadata["assets"])
+    path = env["root"] / "contexts.jsonl"
+    options = dict(retrieval_path=ranked, configuration=cfg, **upstream)
+    context.pack_contexts(output_path=path, **options)
+    packed, _ = context.load_contexts(path, **options)
+    assert len(packed) == assembled["query_count"] == 3
+    assert packed[1]["retained_passage_ids"] == []
+    assert json.loads(packed[1]["messages"][1]["content"])["evidence"] == []
+
+
+def test_availability_v2_partial_store_recovery_preserves_originals_and_cached_requests(environment, monkeypatch):
+    import shutil
+    from test_wikipedia_collect import payload
+    env = environment
+    titles = {1: "Alpha", 2: "Beta", 3: "Gamma", 4: "Delta"}
+    fetches = []
+    def fetch(endpoint, params, user_agent, delay):
+        if "rvprop" in params:
+            page_id = int(params["pageids"]); fetches.append(page_id)
+            data = payload(title=titles[page_id], page_id=page_id, revision=100 + page_id, text=f"{titles[page_id]} independent source.")
+            page = data["query"]["pages"][0]
+            if page_id == 2: page.pop("revisions")
+            if page_id == 3: hidden_main(page)
+        elif "titles" in params:
+            title = params["titles"]
+            data = {"query": {"pages": [{"title": title, "ns": 0, "pageid": next(i for i, t in titles.items() if t == title)}]}}
+        else:
+            assert params["list"] == "search"
+            data = {"query": {"search": []}}
+        body = corpus._json_bytes(data)
+        return {"schema_version": collection.POLICY_VERSION, "request": {"endpoint": endpoint, "params": params},
+            "retrieved_at": "2026-11-01T00:00:00Z", "user_agent": user_agent, "headers": {},
+            "response_body": body.decode(), "response_sha256": corpus._sha256(body)}
+    monkeypatch.setattr(collection, "_fetch", fetch)
+    args = arguments(env, env["discover"]("v2", tuple(titles.values())))
+    env["seed"]((1, 2, 3))
+    with pytest.raises(ValueError, match="Incomplete revision content metadata"):
+        assembly.assemble(**args)
+    failure = json.loads((args["output_dir"] / "failure.json").read_bytes())
+    assert [e["outcome"] for e in failure["completed_articles"]] == ["usable", "unavailable"]
+    assert failure["page_id"] == 3
+    frozen = {p: p.read_bytes() for folder in (args["store_dir"], args["output_dir"], env["revision_cache"])
+        for p in folder.rglob("*") if p.is_file()}
+    new = {**args, "output_dir": env["root"] / "recovered", "store_dir": env["root"] / "recovered_store",
+        "revision_cache_dir": env["root"] / "recovered_cache"}
+    new["store_dir"].mkdir(); shutil.copytree(env["revision_cache"], new["revision_cache_dir"])
+    entry = failure["completed_articles"][0]
+    # Copy only the independently verified usable slot. Terminal v1 and failed
+    # slots remain archived and are reconstructed from cache in fresh directories.
+    assembly._article(args["store_dir"] / entry["store_key"] / "corpus.jsonl",
+        args["store_dir"] / entry["store_key"] / entry["passages_file"], env["revision_cache"], 1,
+        failure["configuration"], outcome_policy=collection.OUTCOME_POLICY_V2)
+    shutil.copytree(args["store_dir"] / entry["store_key"], new["store_dir"] / entry["store_key"])
+    before = list(fetches)
+    with pytest.raises(ValueError, match="Offline cache miss"):
+        collection._snapshot(discovery.ENDPOINT, collection._params({"page_id": 4}, CUTOFF), new["revision_cache_dir"],
+            allow_network=False, user_agent=None, delay=1.0)
+    assert fetches == before
+    result = assembly.assemble(**new, outcome_policy=collection.OUTCOME_POLICY_V2, allow_network=True, user_agent=UA)
+    assert complete(new) == result and fetches == [1, 2, 3, 4]
+    assert result["reused_collected_articles"] == result["reused_preprocessed_articles"] == 1
+    assert result["newly_collected_articles"] == 1 and result["newly_recorded_terminal_articles"] == 2
+    assert result["article_count"] == 4 and result["terminal_unavailable_articles"] == 2
+    assert result["articles"][0]["document"] == entry["document"]
+    assert all(p.read_bytes() == data for p, data in frozen.items())
+    warm = {**new, "output_dir": env["root"] / "recovery_warm"}
+    replay = {**new, "output_dir": env["root"] / "recovery_replay"}
+    checked = assembly.assemble(**warm, outcome_policy=collection.OUTCOME_POLICY_V2)
+    assert assembly.assemble(**replay, outcome_policy=collection.OUTCOME_POLICY_V2) == checked
+    assert complete(warm) == checked and checked["outputs"] == result["outputs"]
+    assert fetches == [1, 2, 3, 4]
+    assert (warm["output_dir"] / "manifest.json").read_bytes() == (replay["output_dir"] / "manifest.json").read_bytes()

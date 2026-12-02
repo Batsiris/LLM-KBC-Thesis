@@ -1,0 +1,107 @@
+{
+  "evaluation": {
+    "benchmark": "lm-kbc-2026",
+    "split": "val",
+    "overall": {
+      "macro-p": 0.8497056277056277,
+      "macro-r": 0.6613774599761146,
+      "macro-f1": 0.6287533577392382,
+      "micro-p": 0.776824034334764,
+      "micro-r": 0.18366311516996447,
+      "micro-f1": 0.29708658186294623
+    },
+    "per_relation": {
+      "awardWonBy": {
+        "macro-p": 0.8003030303030304,
+        "macro-r": 0.048524586960683055,
+        "macro-f1": 0.08509518192451362,
+        "micro-p": 0.8235294117647058,
+        "micro-r": 0.02880658436213992,
+        "micro-f1": 0.055666003976143144
+      },
+      "companyTradesAtStockExchange": {
+        "macro-p": 0.8891666666666665,
+        "macro-r": 0.615,
+        "macro-f1": 0.5836666666666667,
+        "micro-p": 0.5918367346938775,
+        "micro-r": 0.3815789473684211,
+        "micro-f1": 0.464
+      },
+      "countryLandBordersCountry": {
+        "macro-p": 0.9819677871148459,
+        "macro-r": 0.7818977591036416,
+        "macro-f1": 0.7849052907876437,
+        "micro-p": 0.9492753623188406,
+        "micro-r": 0.7318435754189944,
+        "micro-f1": 0.8264984227129336
+      },
+      "hasArea": {
+        "macro-p": 0.7883333333333334,
+        "macro-r": 0.55,
+        "macro-f1": 0.5349999999999999,
+        "micro-p": 0.6875,
+        "micro-r": 0.55,
+        "micro-f1": 0.6111111111111112
+      },
+      "hasCapacity": {
+        "macro-p": 0.7328178694158076,
+        "macro-r": 0.6597938144329897,
+        "macro-f1": 0.6243986254295532,
+        "micro-p": 0.6597938144329897,
+        "micro-r": 0.6597938144329897,
+        "micro-f1": 0.6597938144329897
+      },
+      "personHasCityOfDeath": {
+        "macro-p": 0.9,
+        "macro-r": 0.8,
+        "macro-f1": 0.72,
+        "micro-p": 0.803921568627451,
+        "micro-r": 0.6721311475409836,
+        "micro-f1": 0.7321428571428572
+      }
+    },
+    "metadata": {
+      "upstream": {
+        "repository": "https://github.com/lm-kbc/dataset2026",
+        "commit": "e079024b809568f28cded5537203dfd52f5b04ae",
+        "license": "Apache-2.0",
+        "files": {
+          "evaluate.py": {
+            "source_url": "https://github.com/lm-kbc/dataset2026/blob/e079024b809568f28cded5537203dfd52f5b04ae/evaluate.py",
+            "raw_url": "https://raw.githubusercontent.com/lm-kbc/dataset2026/e079024b809568f28cded5537203dfd52f5b04ae/evaluate.py",
+            "git_blob_sha": "565ead0713aed41315ddca40d3c1f0bb37d9724c",
+            "sha256": "2d592ae177c7b230922bb959da7a8ee1c4c662bf72a99d4dbd0cf62170ff9e22"
+          },
+          "LICENSE": {
+            "source_url": "https://github.com/lm-kbc/dataset2026/blob/e079024b809568f28cded5537203dfd52f5b04ae/LICENSE",
+            "raw_url": "https://raw.githubusercontent.com/lm-kbc/dataset2026/e079024b809568f28cded5537203dfd52f5b04ae/LICENSE",
+            "git_blob_sha": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+            "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+          }
+        },
+        "modifications": "None; upstream files preserved byte-for-byte."
+      },
+      "tolerance": 0.05,
+      "python_version": "3.11.9",
+      "pandas_version": "2.2.3",
+      "gold": {
+        "path": "/home/m/mbatsir/LLM-KBC-Thesis/data/lm_kbc_2026/val.jsonl",
+        "sha256": "ba86b53ac38eb4b23b80391b291e5987ff4bbfe79827596fc09751b1bb0ce2be",
+        "input_records": 475
+      },
+      "predictions": {
+        "path": "/scratch/m/mbatsir/llm-kbc/results/standard_rag/1e89f1f8f26edb040002865741e47b7cb49a148fc230439628a832642d8858f2/mistralai_Ministral-3-14B-Instruct-2512-e8fbbd3c728b732e/0-shot/validation-v1/predictions.jsonl",
+        "sha256": "190742988abf1b57a6c580172f041a6eceb2f1b0ec3d9320462ea1c2a83b15cc",
+        "input_records": 475
+      },
+      "evaluated_pairs": 475
+    }
+  },
+  "completion_sha256": "7dc5c5e68eaa00166bf601ef65848a24540dd28c33286da7f59bcf82fa435f5c",
+  "prediction_sha256": "190742988abf1b57a6c580172f041a6eceb2f1b0ec3d9320462ea1c2a83b15cc",
+  "gold_sha256": "ba86b53ac38eb4b23b80391b291e5987ff4bbfe79827596fc09751b1bb0ce2be",
+  "format_validity_rate": 0.8336842105263158,
+  "inference_runtime_seconds": 402.6489415066317,
+  "model_id": "mistralai/Ministral-3-14B-Instruct-2512",
+  "packing_identity_sha256": "1e89f1f8f26edb040002865741e47b7cb49a148fc230439628a832642d8858f2"
+}

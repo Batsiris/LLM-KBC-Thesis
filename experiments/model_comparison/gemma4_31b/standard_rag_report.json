@@ -1,0 +1,107 @@
+{
+  "evaluation": {
+    "benchmark": "lm-kbc-2026",
+    "split": "val",
+    "overall": {
+      "macro-p": 0.8813508771929824,
+      "macro-r": 0.6652218379665452,
+      "macro-f1": 0.6464429089601665,
+      "micro-p": 0.8257918552036199,
+      "micro-r": 0.18518518518518517,
+      "micro-f1": 0.30252797347699956
+    },
+    "per_relation": {
+      "awardWonBy": {
+        "macro-p": 0.8433333333333334,
+        "macro-r": 0.05434682722042331,
+        "macro-f1": 0.09509051216025113,
+        "micro-p": 0.9148936170212766,
+        "micro-r": 0.029492455418381344,
+        "micro-f1": 0.05714285714285715
+      },
+      "companyTradesAtStockExchange": {
+        "macro-p": 0.9175,
+        "macro-r": 0.62,
+        "macro-f1": 0.594,
+        "micro-p": 0.7111111111111111,
+        "micro-r": 0.42105263157894735,
+        "micro-f1": 0.5289256198347106
+      },
+      "countryLandBordersCountry": {
+        "macro-p": 0.9908088235294118,
+        "macro-r": 0.8446603641456581,
+        "macro-f1": 0.8599432838403426,
+        "micro-p": 0.9779411764705882,
+        "micro-r": 0.7430167597765364,
+        "micro-f1": 0.8444444444444444
+      },
+      "hasArea": {
+        "macro-p": 0.8883333333333333,
+        "macro-r": 0.52,
+        "macro-f1": 0.5116666666666666,
+        "micro-p": 0.8,
+        "micro-r": 0.52,
+        "micro-f1": 0.6303030303030304
+      },
+      "hasCapacity": {
+        "macro-p": 0.7190721649484536,
+        "macro-r": 0.6597938144329897,
+        "macro-f1": 0.6226804123711338,
+        "micro-p": 0.64,
+        "micro-r": 0.6597938144329897,
+        "micro-f1": 0.6497461928934011
+      },
+      "personHasCityOfDeath": {
+        "macro-p": 0.925,
+        "macro-r": 0.8,
+        "macro-f1": 0.7666666666666667,
+        "micro-p": 0.8367346938775511,
+        "micro-r": 0.6721311475409836,
+        "micro-f1": 0.7454545454545455
+      }
+    },
+    "metadata": {
+      "upstream": {
+        "repository": "https://github.com/lm-kbc/dataset2026",
+        "commit": "e079024b809568f28cded5537203dfd52f5b04ae",
+        "license": "Apache-2.0",
+        "files": {
+          "evaluate.py": {
+            "source_url": "https://github.com/lm-kbc/dataset2026/blob/e079024b809568f28cded5537203dfd52f5b04ae/evaluate.py",
+            "raw_url": "https://raw.githubusercontent.com/lm-kbc/dataset2026/e079024b809568f28cded5537203dfd52f5b04ae/evaluate.py",
+            "git_blob_sha": "565ead0713aed41315ddca40d3c1f0bb37d9724c",
+            "sha256": "2d592ae177c7b230922bb959da7a8ee1c4c662bf72a99d4dbd0cf62170ff9e22"
+          },
+          "LICENSE": {
+            "source_url": "https://github.com/lm-kbc/dataset2026/blob/e079024b809568f28cded5537203dfd52f5b04ae/LICENSE",
+            "raw_url": "https://raw.githubusercontent.com/lm-kbc/dataset2026/e079024b809568f28cded5537203dfd52f5b04ae/LICENSE",
+            "git_blob_sha": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+            "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+          }
+        },
+        "modifications": "None; upstream files preserved byte-for-byte."
+      },
+      "tolerance": 0.05,
+      "python_version": "3.11.9",
+      "pandas_version": "2.2.3",
+      "gold": {
+        "path": "/home/m/mbatsir/LLM-KBC-Thesis/data/lm_kbc_2026/val.jsonl",
+        "sha256": "ba86b53ac38eb4b23b80391b291e5987ff4bbfe79827596fc09751b1bb0ce2be",
+        "input_records": 475
+      },
+      "predictions": {
+        "path": "/scratch/m/mbatsir/llm-kbc/results/standard_rag/1e89f1f8f26edb040002865741e47b7cb49a148fc230439628a832642d8858f2/google_gemma-4-31B-it-8ee0b411eb0b5afd/0-shot/validation-v1/predictions.jsonl",
+        "sha256": "c55bf15e9af2ceb50673435a747f6e6d3d320c7536a1e437374f94f452ef3c6e",
+        "input_records": 475
+      },
+      "evaluated_pairs": 475
+    }
+  },
+  "completion_sha256": "de8250871c9674aca29671f18faef766402818b559a2b692a08bc69382ef5387",
+  "prediction_sha256": "c55bf15e9af2ceb50673435a747f6e6d3d320c7536a1e437374f94f452ef3c6e",
+  "gold_sha256": "ba86b53ac38eb4b23b80391b291e5987ff4bbfe79827596fc09751b1bb0ce2be",
+  "format_validity_rate": 0.9957894736842106,
+  "inference_runtime_seconds": 870.6370898969471,
+  "model_id": "google/gemma-4-31B-it",
+  "packing_identity_sha256": "1e89f1f8f26edb040002865741e47b7cb49a148fc230439628a832642d8858f2"
+}

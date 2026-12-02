@@ -1,0 +1,107 @@
+{
+  "evaluation": {
+    "benchmark": "lm-kbc-2026",
+    "split": "val",
+    "overall": {
+      "macro-p": 0.8364467228677755,
+      "macro-r": 0.7074116326392592,
+      "macro-f1": 0.6708928555493553,
+      "micro-p": 0.7342007434944238,
+      "micro-r": 0.20040588533739218,
+      "micro-f1": 0.3148664806695894
+    },
+    "per_relation": {
+      "awardWonBy": {
+        "macro-p": 0.775,
+        "macro-r": 0.04467159798385999,
+        "macro-f1": 0.07855586763435383,
+        "micro-p": 0.5555555555555556,
+        "micro-r": 0.0205761316872428,
+        "micro-f1": 0.03968253968253968
+      },
+      "companyTradesAtStockExchange": {
+        "macro-p": 0.9141666666666666,
+        "macro-r": 0.7175,
+        "macro-f1": 0.6705714285714285,
+        "micro-p": 0.75,
+        "micro-r": 0.5526315789473685,
+        "micro-f1": 0.6363636363636364
+      },
+      "countryLandBordersCountry": {
+        "macro-p": 0.9331041507512096,
+        "macro-r": 0.909173669467787,
+        "macro-f1": 0.8833049733204531,
+        "micro-p": 0.8791208791208791,
+        "micro-r": 0.8938547486033519,
+        "micro-f1": 0.8864265927977839
+      },
+      "hasArea": {
+        "macro-p": 0.7583333333333334,
+        "macro-r": 0.57,
+        "macro-f1": 0.5616666666666666,
+        "micro-p": 0.6705882352941176,
+        "micro-r": 0.57,
+        "micro-f1": 0.6162162162162161
+      },
+      "hasCapacity": {
+        "macro-p": 0.7202176403207331,
+        "macro-r": 0.6701030927835051,
+        "macro-f1": 0.624742268041237,
+        "micro-p": 0.5963302752293578,
+        "micro-r": 0.6701030927835051,
+        "micro-f1": 0.6310679611650484
+      },
+      "personHasCityOfDeath": {
+        "macro-p": 0.89,
+        "macro-r": 0.8,
+        "macro-f1": 0.74,
+        "micro-p": 0.7884615384615384,
+        "micro-r": 0.6721311475409836,
+        "micro-f1": 0.7256637168141593
+      }
+    },
+    "metadata": {
+      "upstream": {
+        "repository": "https://github.com/lm-kbc/dataset2026",
+        "commit": "e079024b809568f28cded5537203dfd52f5b04ae",
+        "license": "Apache-2.0",
+        "files": {
+          "evaluate.py": {
+            "source_url": "https://github.com/lm-kbc/dataset2026/blob/e079024b809568f28cded5537203dfd52f5b04ae/evaluate.py",
+            "raw_url": "https://raw.githubusercontent.com/lm-kbc/dataset2026/e079024b809568f28cded5537203dfd52f5b04ae/evaluate.py",
+            "git_blob_sha": "565ead0713aed41315ddca40d3c1f0bb37d9724c",
+            "sha256": "2d592ae177c7b230922bb959da7a8ee1c4c662bf72a99d4dbd0cf62170ff9e22"
+          },
+          "LICENSE": {
+            "source_url": "https://github.com/lm-kbc/dataset2026/blob/e079024b809568f28cded5537203dfd52f5b04ae/LICENSE",
+            "raw_url": "https://raw.githubusercontent.com/lm-kbc/dataset2026/e079024b809568f28cded5537203dfd52f5b04ae/LICENSE",
+            "git_blob_sha": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+            "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+          }
+        },
+        "modifications": "None; upstream files preserved byte-for-byte."
+      },
+      "tolerance": 0.05,
+      "python_version": "3.11.9",
+      "pandas_version": "2.2.3",
+      "gold": {
+        "path": "/home/m/mbatsir/LLM-KBC-Thesis/data/lm_kbc_2026/val.jsonl",
+        "sha256": "ba86b53ac38eb4b23b80391b291e5987ff4bbfe79827596fc09751b1bb0ce2be",
+        "input_records": 475
+      },
+      "predictions": {
+        "path": "/scratch/m/mbatsir/llm-kbc/results/standard_rag/1e89f1f8f26edb040002865741e47b7cb49a148fc230439628a832642d8858f2/Qwen_Qwen3_5-9B-b0b23d96e1c625da/0-shot/validation-v1/predictions.jsonl",
+        "sha256": "589d2167c2a84f484c22dfad0d0f5d1e8b44cbf3e98621c9963bd6a3cd9085ea",
+        "input_records": 475
+      },
+      "evaluated_pairs": 475
+    }
+  },
+  "completion_sha256": "0f61919f4a3ee74714a92f31e519935d2da58d3f9aa4685927b3f8adcbf466d9",
+  "prediction_sha256": "589d2167c2a84f484c22dfad0d0f5d1e8b44cbf3e98621c9963bd6a3cd9085ea",
+  "gold_sha256": "ba86b53ac38eb4b23b80391b291e5987ff4bbfe79827596fc09751b1bb0ce2be",
+  "format_validity_rate": 0.9978947368421053,
+  "inference_runtime_seconds": 621.7242934526876,
+  "model_id": "Qwen/Qwen3.5-9B",
+  "packing_identity_sha256": "1e89f1f8f26edb040002865741e47b7cb49a148fc230439628a832642d8858f2"
+}

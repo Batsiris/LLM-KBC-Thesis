@@ -1,0 +1,107 @@
+{
+  "evaluation": {
+    "benchmark": "lm-kbc-2026",
+    "split": "val",
+    "overall": {
+      "macro-p": 0.7968250036856848,
+      "macro-r": 0.6522873044006299,
+      "macro-f1": 0.6158185428172216,
+      "micro-p": 0.6550522648083623,
+      "micro-r": 0.19076610857432774,
+      "micro-f1": 0.2954813359528487
+    },
+    "per_relation": {
+      "awardWonBy": {
+        "macro-p": 0.7220448179271709,
+        "macro-r": 0.04626600664896538,
+        "macro-f1": 0.08070208343344198,
+        "micro-p": 0.5,
+        "micro-r": 0.033607681755829906,
+        "micro-f1": 0.06298200514138817
+      },
+      "companyTradesAtStockExchange": {
+        "macro-p": 0.8391666666666666,
+        "macro-r": 0.6075,
+        "macro-f1": 0.5672380952380953,
+        "micro-p": 0.5636363636363636,
+        "micro-r": 0.40789473684210525,
+        "micro-f1": 0.4732824427480916
+      },
+      "countryLandBordersCountry": {
+        "macro-p": 0.8250700280112044,
+        "macro-r": 0.8768207282913164,
+        "macro-f1": 0.7585731982358276,
+        "micro-p": 0.7192118226600985,
+        "micro-r": 0.8156424581005587,
+        "micro-f1": 0.7643979057591623
+      },
+      "hasArea": {
+        "macro-p": 0.72,
+        "macro-r": 0.51,
+        "macro-f1": 0.51,
+        "micro-p": 0.6455696202531646,
+        "micro-r": 0.51,
+        "micro-f1": 0.5698324022346368
+      },
+      "hasCapacity": {
+        "macro-p": 0.7139175257731959,
+        "macro-r": 0.6185567010309279,
+        "macro-f1": 0.6123711340206185,
+        "micro-p": 0.6666666666666666,
+        "micro-r": 0.6185567010309279,
+        "micro-f1": 0.6417112299465241
+      },
+      "personHasCityOfDeath": {
+        "macro-p": 0.9,
+        "macro-r": 0.78,
+        "macro-f1": 0.73,
+        "micro-p": 0.7959183673469388,
+        "micro-r": 0.639344262295082,
+        "micro-f1": 0.7090909090909091
+      }
+    },
+    "metadata": {
+      "upstream": {
+        "repository": "https://github.com/lm-kbc/dataset2026",
+        "commit": "e079024b809568f28cded5537203dfd52f5b04ae",
+        "license": "Apache-2.0",
+        "files": {
+          "evaluate.py": {
+            "source_url": "https://github.com/lm-kbc/dataset2026/blob/e079024b809568f28cded5537203dfd52f5b04ae/evaluate.py",
+            "raw_url": "https://raw.githubusercontent.com/lm-kbc/dataset2026/e079024b809568f28cded5537203dfd52f5b04ae/evaluate.py",
+            "git_blob_sha": "565ead0713aed41315ddca40d3c1f0bb37d9724c",
+            "sha256": "2d592ae177c7b230922bb959da7a8ee1c4c662bf72a99d4dbd0cf62170ff9e22"
+          },
+          "LICENSE": {
+            "source_url": "https://github.com/lm-kbc/dataset2026/blob/e079024b809568f28cded5537203dfd52f5b04ae/LICENSE",
+            "raw_url": "https://raw.githubusercontent.com/lm-kbc/dataset2026/e079024b809568f28cded5537203dfd52f5b04ae/LICENSE",
+            "git_blob_sha": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+            "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+          }
+        },
+        "modifications": "None; upstream files preserved byte-for-byte."
+      },
+      "tolerance": 0.05,
+      "python_version": "3.11.9",
+      "pandas_version": "2.2.3",
+      "gold": {
+        "path": "/home/m/mbatsir/LLM-KBC-Thesis/data/lm_kbc_2026/val.jsonl",
+        "sha256": "ba86b53ac38eb4b23b80391b291e5987ff4bbfe79827596fc09751b1bb0ce2be",
+        "input_records": 475
+      },
+      "predictions": {
+        "path": "/scratch/m/mbatsir/llm-kbc/results/standard_rag/1e89f1f8f26edb040002865741e47b7cb49a148fc230439628a832642d8858f2/ibm-granite_granite-4_1-8b-9e17408bbf796564/0-shot/validation-v1/predictions.jsonl",
+        "sha256": "adc239b8cb0f793cff9312ff2b2d96b7226448b8ad7c8124adc92709d5eecbc2",
+        "input_records": 475
+      },
+      "evaluated_pairs": 475
+    }
+  },
+  "completion_sha256": "9afecf47ebf4399a40ffc856e3ef6944454deb1bf1f12d3f234641fb1e50e7b7",
+  "prediction_sha256": "adc239b8cb0f793cff9312ff2b2d96b7226448b8ad7c8124adc92709d5eecbc2",
+  "gold_sha256": "ba86b53ac38eb4b23b80391b291e5987ff4bbfe79827596fc09751b1bb0ce2be",
+  "format_validity_rate": 0.9936842105263158,
+  "inference_runtime_seconds": 361.0854776967317,
+  "model_id": "ibm-granite/granite-4.1-8b",
+  "packing_identity_sha256": "1e89f1f8f26edb040002865741e47b7cb49a148fc230439628a832642d8858f2"
+}

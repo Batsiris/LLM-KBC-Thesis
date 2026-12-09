@@ -13,7 +13,8 @@ def rag_shell(shell_run):
     text = stub.read_text(encoding='utf-8').replace('set -eu\n',
         'set -eu\nprintf "%s\\n" "$HF_HUB_OFFLINE" "$TRANSFORMERS_OFFLINE" >"$TEST_ARGS.offline"\n', 1)
     stub.write_text(text, encoding='utf-8', newline='\n')
-    overrides={'SLURM_ARRAY_TASK_ID':'0','RAG_PACKING_ID':'a'*64,'RAG_EXPECTED_RECORDS':'18'}
+    overrides={'SLURM_ARRAY_TASK_ID':'0','RAG_PACKING_ID':'a'*64,'RAG_EXPECTED_RECORDS':'18',
+               'RAG_EMPTY_EVIDENCE':'0'}
     for key in ('CONTEXTS','RETRIEVAL','DISCOVERY'):
         p=root/(key.lower()+'.jsonl');p.write_bytes(b'{}\n');overrides['RAG_'+key]=shell_path(p)
     for key in ('ASSEMBLY','DISCOVERY_CACHE','ARTICLE_STORE','REVISION_CACHE'):
@@ -82,3 +83,20 @@ def test_failure_status_propagation(rag_shell):
 def test_offline_exports_are_mandatory():
     text=(Path(__file__).parents[1]/'scripts/slurm/rag_inference.sbatch').read_text()
     assert 'export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1' in text
+
+
+@pytest.mark.parametrize('value', ['0', '1'])
+def test_matched_empty_evidence_wiring(rag_shell, value):
+    run, _, root = rag_shell
+    result = run(extra={'RAG_EMPTY_EVIDENCE': value, 'RAG_EXPECTED_RECORDS': '475'})
+    assert result.returncode == 0, result.stderr
+    args = (root / 'args').read_text().splitlines()
+    assert args.count('--empty-evidence') == int(value)
+    assert args[args.index('--expected-records') + 1] == '475'
+
+
+@pytest.mark.parametrize('model,value', [('granite', '1'), ('qwen', 'yes')])
+def test_matched_empty_evidence_invalid_selection(rag_shell, model, value):
+    run, _, root = rag_shell
+    result = run((model, 'empty-v1'), {'RAG_EMPTY_EVIDENCE': value})
+    assert result.returncode != 0 and not (root / 'args').exists()

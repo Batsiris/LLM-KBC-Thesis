@@ -2,7 +2,7 @@
 
 This external-evidence baseline is not an official closed-book submission. It
 consumes frozen `rag-context-v1` messages: zero demonstrations, one generation per
-record/model, no evidence editing, retries, repair or answer filtering. All
+record/model, no evidence editing, retries, repair or answer filtering by default. All
 no-evidence outcomes receive generation. The unchanged strict parser preserves
 finite numeric token spelling and whole-fence behavior; malformed responses become
 explicit `parse-failure-as-abstention-v1` predictions. Infrastructure failures do
@@ -237,3 +237,99 @@ python -B -m llm_kbc.rag_inference report \
   --revision-cache-dir "$VAL_REVISION_CACHE" --cache-dir "$HF_HUB_CACHE" \
   --model "$MODEL" --predictions "$PREDICTIONS" --data-dir data/lm_kbc_2026 --split val
 ```
+
+## Matched empty-evidence ablation (RAG-07.1)
+
+The opt-in `--empty-evidence` condition is supported for **Qwen/Qwen3.5-9B only**.
+It first validates the original frozen contexts through the complete native
+reader chain. It then changes only the decoded user object's `evidence` value
+to `[]`, retaining the field, all other user fields, canonical JSON serialization
+and the exact system message. It does not repack, retrieve, rewrite instructions,
+read gold labels or select a smaller cohort. This is a matched intervention on
+Standard RAG, distinct from the earlier zero-shot prompt.
+
+The selected tokenizer is reloaded through the existing cache-only preflight;
+its assets and native settings must match the source packing. Transformed message
+hashes, input token counts and token-ID hashes are freshly computed and checked
+again in the generation tensor path. Original empty-evidence controls must retain
+identical messages **and** native measurements. Structural-only verification is
+not supported for this condition. Default Standard RAG behavior is unchanged.
+
+Metadata `rag.evidence_ablation` records policy `matched-empty-evidence-v1`, the
+original ordered input bindings, unchanged input indices, and changed/unchanged
+counts. The source `packing_identity_sha256` still identifies the **original**
+contexts; it is not a claim that the transformed prompts are those contexts.
+The experiment identity includes the transformation and new input measurements.
+Outputs are isolated beneath `<output-root>/matched-empty-evidence-v1/`, followed
+by the existing packing/model/condition/run layout. Completion manifests identify
+`matched_empty_evidence_predictions`. Raw logs, abstentions, interruption handling,
+no-overwrite checks and separate official scoring remain the existing paths.
+Use the flag consistently for `run`, `verify` and `report`.
+
+The matched validation run must use all **475** original ordered queries. The
+expected **28** original empty-evidence queries are an unchanged-input control
+cohort, not exclusions; verify their count and retain their recorded indices
+before GPU execution. Do not equate identical inputs with a guarantee of identical
+outputs across different hardware or software. Gold may enter only the separate
+offline `report` step.
+
+The locally inspected original Qwen transfer bundle records revision
+`c202236235762e1c871ad0ccb60c8ee5ba337b9a`, full BF16/no quantization, thinking
+disabled, seed 0, eager attention, batch size 1, greedy `do_sample=False`, one beam,
+512 new tokens and a 4096-token context ceiling. Actual generation EOS and padding
+were both **248044** (the tokenizer's EOS was separately **248046**); do not replace
+model-generation EOS with tokenizer EOS. The loader remains unchanged. Match the
+original isolated environment, including Transformers 5.5.0 and PyTorch
+2.8.0+cu128; compare the resulting generation configuration and environment record
+with the archived original metadata before accepting the experiment as matched.
+
+Required Aristotle inputs are the original `contexts.jsonl` and completion
+manifest, frozen packing `config.json`, retrieval/discovery JSONL and manifests,
+discovery selected-article artifact and cache, complete assembly/article store and
+revision cache, and the bound tokenizer snapshots for **all four** original
+packing profiles. The assembly requires `manifest.json`, `articles.jsonl`,
+`query_articles.jsonl`, `query_availability.jsonl`, `corpus.jsonl` with its manifest
+and collection report, and `passages.jsonl` with its manifest and diagnostics.
+Only Qwen weights are needed for generation. Keep the original
+Qwen prediction sidecars/manifest and environment/logs for comparison. The local
+transfer bundle does not supply the complete native evidence/tokenizer chain.
+The historical inference dirty-flag limitation remains unresolved.
+
+After code review and explicit synchronization, set the existing `RAG_*` paths
+to the original full-validation artifacts (never new retrieval or edited contexts).
+The following are proposed commands, **not an executed ablation**:
+
+```bash
+cd "$HOME/LLM-KBC-Thesis"
+: "${BENCH_SCRATCH_ROOT:?}" "${BENCH_PYTHON:?}" "${HF_HUB_CACHE:?}"
+: "${RAG_CONTEXTS:?}" "${RAG_CONFIG:?}" "${RAG_RETRIEVAL:?}" "${RAG_ASSEMBLY:?}"
+: "${RAG_DISCOVERY:?}" "${RAG_DISCOVERY_CACHE:?}" "${RAG_ARTICLE_STORE:?}" "${RAG_REVISION_CACHE:?}"
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export HF_HOME="${HF_HOME:-$BENCH_SCRATCH_ROOT/huggingface}"
+export XDG_CACHE_HOME="$BENCH_SCRATCH_ROOT/cache" TMPDIR="$BENCH_SCRATCH_ROOT/tmp"
+export RAG_PACKING_ID=1e89f1f8f26edb040002865741e47b7cb49a148fc230439628a832642d8858f2
+export RAG_EXPECTED_RECORDS=475 RAG_EMPTY_EVIDENCE=1
+export BENCH_OUTPUT_ROOT="$BENCH_SCRATCH_ROOT/results/rag_empty_evidence"
+MATCHED=(--contexts "$RAG_CONTEXTS" --config "$RAG_CONFIG"
+  --retrieval "$RAG_RETRIEVAL" --assembly "$RAG_ASSEMBLY"
+  --discovery "$RAG_DISCOVERY" --discovery-cache-dir "$RAG_DISCOVERY_CACHE"
+  --store-dir "$RAG_ARTICLE_STORE" --revision-cache-dir "$RAG_REVISION_CACHE"
+  --cache-dir "$HF_HUB_CACHE" --model Qwen/Qwen3.5-9B
+  --expected-packing-identity "$RAG_PACKING_ID" --expected-records 475 --empty-evidence)
+# CPU preflight only: run in an appropriate CPU allocation with existing scratch caches.
+CUDA_VISIBLE_DEVICES="" "$BENCH_PYTHON" -B -m llm_kbc.rag_inference run "${MATCHED[@]}" \
+  --output-root "$BENCH_OUTPUT_ROOT" --run-id empty-validation-v1 --preflight-only
+# Gate: verified_records=475, unchanged_input_count=28, changed_input_count=447.
+# Submit only after reviewing preflight and original-run configuration/environment.
+bash scripts/slurm/rag_inference.sbatch submit qwen empty-validation-v1
+# After completion, PREDICTIONS is the newly created ablation prediction path.
+"$BENCH_PYTHON" -B -m llm_kbc.rag_inference verify "${MATCHED[@]}" --predictions "$PREDICTIONS"
+"$BENCH_PYTHON" -B -m llm_kbc.rag_inference report "${MATCHED[@]}" --predictions "$PREDICTIONS" \
+  --data-dir data/lm_kbc_2026 --split val
+```
+
+The Slurm wrapper accepts `RAG_EMPTY_EVIDENCE=0` (default) or `1`; the latter
+rejects non-Qwen tasks and forwards the explicit flag. It preserves scratch log,
+cache and output safeguards. Keep every ablation artifact separate, archive it
+outside scratch, and use a fresh run ID for retries. No real 475-query native
+preflight, verification of the 28 controls, or GPU ablation was performed locally.

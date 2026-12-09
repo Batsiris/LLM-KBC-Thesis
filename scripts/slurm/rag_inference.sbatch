@@ -13,6 +13,7 @@
 # Use this file's submit mode so Slurm opens logs outside /home.
 # --output/--error are submission options: shell variables in #SBATCH do not expand.
 # This is a separate frozen-context pipeline; baseline scripts remain unchanged.
+# RAG_EMPTY_EVIDENCE=1 opts into the Qwen-only matched empty-evidence ablation.
 set -Eeuo pipefail
 trap 'rc=$?; printf "ERROR file=%s line=%s exit=%s command=%q\n" "${BASH_SOURCE[0]}" "$LINENO" "$rc" "$BASH_COMMAND" >&2; exit "$rc"' ERR
 # Submit mode resolves log paths before sbatch opens them; #SBATCH cannot expand shell variables.
@@ -134,6 +135,13 @@ for path in "$RAG_ASSEMBLY" "$RAG_DISCOVERY_CACHE" "$RAG_ARTICLE_STORE" "$RAG_RE
   [[ -d "$path" ]] || { echo "Missing upstream directory: $path" >&2; exit 2; }
 done
 extra=()
+case "${RAG_EMPTY_EVIDENCE:-0}" in
+  0) ;;
+  1)
+    [[ "$model" = 'Qwen/Qwen3.5-9B' ]] || { echo "Empty evidence requires qwen" >&2; exit 2; }
+    extra+=(--empty-evidence) ;;
+  *) echo "RAG_EMPTY_EVIDENCE must be 0 or 1" >&2; exit 2 ;;
+esac
 if [[ -n "${RAG_EXPECTED_RECORDS:-}" ]]; then
   [[ "$RAG_EXPECTED_RECORDS" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid expected record count" >&2; exit 2; }
   extra+=(--expected-records "$RAG_EXPECTED_RECORDS")

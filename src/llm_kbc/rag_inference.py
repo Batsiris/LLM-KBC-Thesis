@@ -13,6 +13,7 @@ from . import benchmark as bench, evidence_corpus as corpus, rag_context as cont
 from .prediction_io import load_predictions, validate_prediction
 
 VERSION = "rag-inference-v1"
+EMPTY_EVIDENCE_POLICY = "matched-empty-evidence-v1"
 VAL_SHA256 = "ba86b53ac38eb4b23b80391b291e5987ff4bbfe79827596fc09751b1bb0ce2be"
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "configs/rag_context_v1.json"
 Error = zero_shot.InferenceError
@@ -64,7 +65,11 @@ def _binding(records, manifest, contexts_path, model):
 def _load(*, contexts_path, configuration, model, expected_packing_identity,
           retrieval_path, assembly_dir, discovery_path, discovery_cache_dir,
           store_dir=None, revision_cache_dir=None, cache_dir=None, model_caches=None,
-          expected_count=None, structural_only=False):
+          expected_count=None, structural_only=False, empty_evidence=False):
+    if type(empty_evidence) is not bool:
+        raise Error("empty_evidence must be a boolean")
+    if empty_evidence and (structural_only or model != context._ROSTER[0]):
+        raise Error("Matched empty evidence requires Qwen3.5 and native tokenizer verification")
     if type(structural_only) is not bool:
         raise Error("structural_only must be a boolean verification option")
     if not isinstance(expected_packing_identity, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_packing_identity):
@@ -79,7 +84,35 @@ def _load(*, contexts_path, configuration, model, expected_packing_identity,
         model_caches=model_caches, expected_count=expected_count)
     if manifest["packing_identity_sha256"] != expected_packing_identity:
         raise Error("Unexpected packing identity")
-    return records, _binding(records, manifest, contexts_path, model)
+    binding = _binding(records, manifest, contexts_path, model)
+    if empty_evidence:
+        records, binding = _empty_evidence(records, binding, dict(cache_dir=cache_dir, model_caches=model_caches))
+    return records, binding
+
+
+def _empty_evidence(records, binding, options):
+    """Derive messages from verified contexts; preserve their original source binding."""
+    binding = copy.deepcopy(binding)
+    original_inputs = copy.deepcopy(binding["ordered_inputs"])
+    transformed, controls = [], []
+    for record, identity in zip(records, original_inputs, strict=True):
+        messages = copy.deepcopy(record["messages"])
+        user = json.loads(messages[1]["content"])
+        if not user["evidence"]:
+            controls.append(identity["input_index"])
+        user["evidence"] = []
+        messages[1]["content"] = corpus._json_bytes(user).decode("utf-8").rstrip("\n")
+        if identity["input_index"] in controls:
+            _same(messages, record["messages"], "unchanged empty-evidence control")
+        transformed.append({"messages": messages, "messages_sha256": bench._chat_hash(messages)})
+    binding["evidence_ablation"] = {
+        "policy": EMPTY_EVIDENCE_POLICY, "original_ordered_inputs": original_inputs,
+        "unchanged_input_indices": controls, "unchanged_input_count": len(controls),
+        "changed_input_count": len(records) - len(controls),
+    }
+    # Reuse the native preflight and tensor-format checks, never archived counts.
+    _selected(transformed, binding, options, recompute=True)
+    return transformed, binding
 
 
 def _run_config(binding):
@@ -95,7 +128,7 @@ def _expectations(binding):
             ("messages_sha256", "input_tokens", "input_ids_sha256")} for r in binding["ordered_inputs"]}}
 
 
-def _selected(records, binding, options):
+def _selected(records, binding, options, *, recompute=False):
     config = _run_config(binding)
     cache = (options.get("model_caches") or {}).get(config.model, options.get("cache_dir"))
     inventory = context._assets(binding["selected_tokenizer"]["profile"], cache)
@@ -109,6 +142,12 @@ def _selected(records, binding, options):
         "selected native serialization")
     for r, prompt, expected in zip(records, prompts, binding["ordered_inputs"], strict=True):
         _same(prompt["messages"], r["messages"], "preflight logical messages")
+        if recompute:
+            original = copy.deepcopy(expected)
+            expected.update(messages_sha256=r["messages_sha256"], input_tokens=prompt["input_tokens"],
+                            input_ids_sha256=prompt["input_ids_sha256"])
+            if expected["input_index"] in binding["evidence_ablation"]["unchanged_input_indices"]:
+                _same(expected, original, "unchanged control native serialization")
         _same({"input_tokens": prompt["input_tokens"], "input_ids_sha256": prompt["input_ids_sha256"]},
             {k: expected[k] for k in ("input_tokens", "input_ids_sha256")}, "selected preflight count/hash")
     expected = _expectations(binding)
@@ -293,7 +332,8 @@ def _outputs(output, binding):
 
 
 def _completion(output, binding, metadata):
-    return {"schema_version": VERSION, "status": "complete", "artifact_role": "standard_rag_predictions",
+    role = "matched_empty_evidence_predictions" if "evidence_ablation" in binding else "standard_rag_predictions"
+    return {"schema_version": VERSION, "status": "complete", "artifact_role": role,
         "packing_identity_sha256": binding["packing_identity_sha256"],
         "experiment_identity_sha256": _experiment(binding, _run_config(binding), metadata),
         "ordered_inputs_sha256": context._digest(binding["ordered_inputs"]),
@@ -309,11 +349,16 @@ def run(*, output_root, run_id, preflight_only=False, **options):
         raise Error("Output root must be absolute and must not contain traversal components")
     records, binding = _load(structural_only=False, **options)
     config, cache, tokenizer, preflight, expected = _selected(records, binding, options)
-    output = bench.output_path(Path(output_root) / binding["packing_identity_sha256"], config, run_id)
+    root = Path(output_root)
+    if "evidence_ablation" in binding:
+        root = root / EMPTY_EVIDENCE_POLICY
+    output = bench.output_path(root / binding["packing_identity_sha256"], config, run_id)
     if preflight_only:
         return {"status": "preflight_only", "model": config.model,
             "packing_identity_sha256": binding["packing_identity_sha256"], "verified_records": len(records),
-            "generation_input_counts_and_hashes_verified": True}
+            "generation_input_counts_and_hashes_verified": True,
+            **({"evidence_ablation": {k: v for k, v in binding["evidence_ablation"].items()
+                if k != "original_ordered_inputs"}} if "evidence_ablation" in binding else {})}
     generate, runtime = bench._load_generator(config, tokenizer, preflight, cache,
         verified_inputs=expected, local_files_only=True)
     _same(context._assets(binding["selected_tokenizer"]["profile"], cache),
@@ -387,7 +432,9 @@ def report(*, data_dir, split, predictions, **options):
         "prediction_sha256": checked["metadata"]["output_sha256"], "gold_sha256": fingerprint,
         "format_validity_rate": checked["metadata"]["format_validity_rate"],
         "inference_runtime_seconds": checked["metadata"]["inference_runtime_seconds"],
-        "model_id": options["model"], "packing_identity_sha256": options["expected_packing_identity"]}
+        "model_id": options["model"], "packing_identity_sha256": options["expected_packing_identity"],
+        **({"evidence_ablation": {k: v for k, v in checked["metadata"]["rag"]["evidence_ablation"].items()
+            if k != "original_ordered_inputs"}} if "evidence_ablation" in checked["metadata"]["rag"] else {})}
 
 
 def main(argv=None):
@@ -402,6 +449,8 @@ def main(argv=None):
         cmd.add_argument("--model-cache", action="append", default=[], metavar="MODEL=HUB_CACHE")
         cmd.add_argument("--expected-packing-identity", required=True)
         cmd.add_argument("--expected-records", type=int)
+        cmd.add_argument("--empty-evidence", action="store_true",
+                         help="Qwen-only matched ablation: empty the verified evidence list and re-tokenize")
         if name == "run":
             cmd.add_argument("--output-root", required=True, type=Path)
             cmd.add_argument("--run-id", required=True)
@@ -426,6 +475,8 @@ def main(argv=None):
             discovery_cache_dir=args.discovery_cache_dir, store_dir=args.store_dir,
             revision_cache_dir=args.revision_cache_dir, cache_dir=args.cache_dir, model_caches=caches,
             model=args.model, expected_packing_identity=args.expected_packing_identity, expected_count=args.expected_records)
+        if args.empty_evidence:
+            options["empty_evidence"] = True
         if args.command == "run":
             result = run(**options, output_root=args.output_root, run_id=args.run_id, preflight_only=args.preflight_only)
         elif args.command == "verify":

@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -644,3 +645,104 @@ def test_documented_command_arguments_use_actual_parsers(monkeypatch):
         rag.main(expand(["report", "${COMMON[@]}", "--model", "$MODEL", "--predictions", "placeholder",
                          "--data-dir", "placeholder", "--split", "train"]))
     assert captured[-1].expected_records == 18 and captured[-1].split == "train"
+    with pytest.raises(Parsed):
+        rag.main(expand(["run", "${COMMON[@]}", "--model", "$MODEL", "--output-root", "placeholder",
+                         "--run-id", "empty-v1", "--empty-evidence", "--preflight-only"]))
+    assert captured[-1].empty_evidence and captured[-1].preflight_only
+
+
+def test_matched_empty_evidence_native_run_and_source_preservation(integration):
+    options, calls, root = integration
+    paths = [options["contexts_path"], Path(str(options["contexts_path"]) + ".manifest.json"),
+             options["retrieval_path"]]
+    before = {p: p.read_bytes() for p in paths}
+    original, source = rag._load(**options)
+    result = execute(integration, empty_evidence=True)
+    checked = rag.verify(predictions=result["predictions"], empty_evidence=True, **options)
+    binding = checked["metadata"]["rag"]
+    ablation = binding["evidence_ablation"]
+    assert ablation == {"policy": "matched-empty-evidence-v1",
+        "original_ordered_inputs": source["ordered_inputs"], "unchanged_input_indices": [3],
+        "unchanged_input_count": 1, "changed_input_count": 2}
+    assert binding["context_files"] == source["context_files"]
+    assert binding["selected_tokenizer"] == source["selected_tokenizer"]
+    for old, new, actual, expected in zip(original, calls["generate"],
+            binding["ordered_inputs"], source["ordered_inputs"], strict=True):
+        old_user, new_user = (json.loads(m[1]["content"]) for m in (old["messages"], new))
+        assert new_user.pop("evidence") == []
+        old_user.pop("evidence")
+        assert new_user == old_user and new[0] == old["messages"][0]
+        assert {k: v for k, v in actual.items() if k not in (
+            "messages_sha256", "input_tokens", "input_ids_sha256")} == {k: v for k, v in expected.items() if k not in (
+            "messages_sha256", "input_tokens", "input_ids_sha256")}
+        if actual["input_index"] == 3:
+            assert new == old["messages"] and actual == expected
+        else:
+            assert actual["messages_sha256"] != expected["messages_sha256"]
+            assert actual["input_ids_sha256"] != expected["input_ids_sha256"]
+            assert actual["input_tokens"] < expected["input_tokens"]
+    assert [r["ObjectEntities"] for r in checked["predictions"]] == [["104.40", "?"], [], []]
+    assert checked["metadata"]["configuration"] == asdict(rag._run_config(source))
+    assert rag.EMPTY_EVIDENCE_POLICY in Path(result["predictions"]).parts
+    assert json.loads(Path(str(result["predictions"]) + ".manifest.json").read_bytes())["artifact_role"] == "matched_empty_evidence_predictions"
+    assert {p: p.read_bytes() for p in paths} == before
+    with pytest.raises(ValueError):
+        rag.verify(predictions=result["predictions"], **options)
+    with pytest.raises(ValueError, match="existing run"):
+        execute(integration, empty_evidence=True)
+
+
+def test_matched_empty_evidence_475_queries_and_28_controls(integration):
+    options, calls, _ = integration
+    records, binding = rag._load(**options)
+    many, identities = [], []
+    for index in range(1, 476):
+        source = copy.deepcopy(records[2 if index <= 28 else 0])
+        user = json.loads(source["messages"][1]["content"])
+        user["subject"] = f"Synthetic {index}"
+        source["messages"][1]["content"] = corpus._json_bytes(user).decode().rstrip("\n")
+        source["messages_sha256"] = bench._chat_hash(source["messages"])
+        many.append(source)
+        identity = copy.deepcopy(binding["ordered_inputs"][2 if index <= 28 else 0])
+        identity.update(input_index=index, SubjectEntity=user["subject"],
+                        **expectation(source["messages"], [0]))
+        # Independently obtain the synthetic source's native measurements.
+        prompts = [{"messages": source["messages"]}]
+        bench._tokenizer_preflight(rag._run_config(binding), prompts, None,
+                                  local_files_only=True, native_tokens_only=True)
+        identity.update({k: prompts[0][k] for k in ("input_tokens", "input_ids_sha256")})
+        identities.append(identity)
+    binding["ordered_inputs"] = identities
+    before = copy.deepcopy((many, binding))
+    transformed, derived = rag._empty_evidence(many, binding, options)
+    assert len(transformed) == len(derived["ordered_inputs"]) == 475
+    assert derived["evidence_ablation"]["unchanged_input_indices"] == list(range(1, 29))
+    assert derived["evidence_ablation"]["changed_input_count"] == 447
+    assert all(json.loads(r["messages"][1]["content"])["evidence"] == [] for r in transformed)
+    assert [i["SubjectEntity"] for i in derived["ordered_inputs"]] == [i["SubjectEntity"] for i in identities]
+    assert (many, binding) == before
+    assert rag._empty_evidence(many, binding, options) == (transformed, derived)
+
+
+def test_matched_empty_preflight_and_interruption(integration):
+    options, calls, root = integration
+    result = execute(integration, empty_evidence=True, preflight_only=True)
+    assert result["verified_records"] == 3 and result["evidence_ablation"]["unchanged_input_count"] == 1
+    assert not calls["load"] and not root.exists()
+    calls["responses"] = ['[]', RuntimeError("OOM")]
+    with pytest.raises(RuntimeError, match="OOM"):
+        execute(integration, empty_evidence=True)
+    assert not list(root.rglob("predictions.jsonl")) and not list(root.rglob("*.manifest.json"))
+
+
+@pytest.mark.parametrize("changes", [{"model": context._ROSTER[1]}, {"structural_only": True},
+                                     {"empty_evidence": "yes"}])
+def test_matched_empty_rejects_unsupported_options(integration, changes):
+    with pytest.raises(ValueError):
+        rag._load(**{**integration[0], "empty_evidence": True, **changes})
+    assert not integration[1]["load"]
+
+
+def test_default_and_explicit_original_condition_agree(integration):
+    options, _, _ = integration
+    assert rag._load(**options) == rag._load(**options, empty_evidence=False)

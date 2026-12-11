@@ -566,6 +566,11 @@ the conclusions that can be drawn about generalization.
 
 ## QLoRA supervised fine-tuning v1 (implementation only)
 
+For the separate opt-in **Qwen 3.5 9B** profile, native CPU preflight, candidate
+environment and Aristotle smoke/full/inference commands, see
+[Qwen 3.5 QLoRA](docs/qlora_qwen35.md). Native GPU training has not been validated;
+the existing Qwen 2.5 paths and archived results remain preserved.
+
 `llm_kbc.qlora_train` reuses training-only preparation, strict chat-template
 tokenization, and padding. It reads targets only from `train.jsonl`, preserves
 first-alias spelling and file order, and performs no validation/test evaluation.

@@ -21,7 +21,7 @@ from importlib.metadata import distributions, version
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import fine_tuning_data, fine_tuning_tokens, zero_shot
+from . import fine_tuning_data, fine_tuning_tokens, zero_shot, qlora_qwen35
 from .dataset_inspector import DatasetError
 
 
@@ -116,11 +116,12 @@ def _source_provenance() -> dict:
              Path(zero_shot.__file__), Path(__file__).with_name("prediction_io.py"),
              Path(__file__).with_name("dataset_inspector.py"), Path(__file__).with_name("few_shot.py"),
              root / "pyproject.toml"]
+    paths.append(Path(qlora_qwen35.__file__))
     return {"commit": commit, "working_tree_dirty": bool(dirty),
             "files_sha256": {str(path.relative_to(root)): _sha256(path) for path in paths}}
 
 
-def _load_runtime():
+def _load_runtime(profile="qwen25"):
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"  # Before torch/CUDA initialization.
     try:
         import torch
@@ -129,11 +130,15 @@ def _load_runtime():
         import accelerate
         import bitsandbytes
     except (ImportError, OSError) as error:
-        raise TrainingError('GPU dependencies unavailable; use the reviewed ".[fine-tuning]" environment') from error
-    for package, expected in REQUIRED_VERSIONS.items():
+        extra = "qlora-qwen35" if profile == "qwen35" else "fine-tuning"
+        raise TrainingError(f'GPU dependencies unavailable; use the reviewed ".[{extra}]" environment') from error
+    required = qlora_qwen35.VERSIONS if profile == "qwen35" else REQUIRED_VERSIONS
+    for package, expected in required.items():
         actual = version(package)
         if actual.split("+")[0] != expected:
             raise TrainingError(f"Require {package}=={expected}; found {actual}")
+    if profile == "qwen35" and (version("torch") != "2.8.0+cu128" or torch.version.cuda != "12.8"):
+        raise TrainingError("Qwen 3.5 candidate GPU environment requires torch==2.8.0+cu128 / CUDA 12.8")
     if int(os.environ.get("WORLD_SIZE", "1")) != 1 or torch.cuda.device_count() != 1:
         raise TrainingError("Exactly one visible CUDA GPU and one process are required")
     if not torch.cuda.is_available() or not torch.version.cuda or getattr(torch.version, "hip", None):
@@ -205,6 +210,7 @@ def run_training(
     data_dir: Path, output_dir: Path, *, config: TrainingConfig = TrainingConfig(),
     cache_dir: Path | None = None, checkpoint_dir: Path | None = None, tmp_dir: Path | None = None,
     expected_train_sha256: str | None = None,
+    profile: str = "qwen25", smoke: bool = False,
 ) -> dict:
     """Train from scratch into fresh directories, saving adapters only on success.
 
@@ -218,6 +224,14 @@ def run_training(
     """
     if not isinstance(config, TrainingConfig):
         raise TrainingError("config must be a validated TrainingConfig")
+    if profile not in ("qwen25", "qwen35") or (smoke and profile != "qwen35"):
+        raise TrainingError("Unsupported training profile/smoke combination")
+    modern = profile == "qwen35"
+    if modern:
+        primary = TrainingConfig(max_length=4096)
+        expected_config = TrainingConfig(max_length=4096, epochs=1.0, gradient_accumulation_steps=4) if smoke else primary
+        if config != expected_config:
+            raise TrainingError("Qwen 3.5 uses the predefined primary or explicit smoke configuration")
     if expected_train_sha256 is not None:
         if (
             not isinstance(expected_train_sha256, str) or len(expected_train_sha256) != 64
@@ -232,13 +246,24 @@ def run_training(
         raise TrainingError(
             f"Training dataset SHA256 mismatch for {train}: expected {expected_train_sha256}, actual {train_hash}"
         )
-    examples = select_training_data(data_dir, config)
+    examples = qlora_qwen35.prepared_dataset(data_dir) if modern else select_training_data(data_dir, config)
+    model_id = qlora_qwen35.MODEL if modern else zero_shot.DEFAULT_MODEL
+    revision = qlora_qwen35.REVISION if modern else zero_shot.DEFAULT_REVISION
+    native_report = native_features = native_tokenizer = None
+    if modern:
+        native_tokenizer = qlora_qwen35.load_tokenizer(cache)
+        native_report, native_features = qlora_qwen35.preflight(examples, native_tokenizer)
+        if native_report["status"] != "complete":
+            raise TrainingError("Native full-training preflight failed; run --preflight-only for diagnostics")
+        indices = qlora_qwen35.smoke_indices(examples, native_features) if smoke else list(range(len(examples)))
+        examples = [examples[index] for index in indices]
+        native_features = [native_features[index] for index in indices]
     source = _source_provenance()
-    runtime = _load_runtime()
+    runtime = _load_runtime("qwen35") if modern else _load_runtime()
     torch, tf, peft = runtime.torch, runtime.transformers, runtime.peft
     record = {
         "experiment": "lm-kbc-2026-qlora-v1", "status": "running", "source": source,
-        "model_id": zero_shot.DEFAULT_MODEL, "model_revision": zero_shot.DEFAULT_REVISION,
+        "model_id": model_id, "model_revision": revision,
         "prompt_version": zero_shot.PROMPT_VERSION, "training_config": asdict(config),
         "effective_batch_size": config.micro_batch_size * config.gradient_accumulation_steps,
         "partial_final_batch": "retained; nominal effective batch may be smaller on the last update",
@@ -259,6 +284,18 @@ def run_training(
                         "gpu_memory_bytes": torch.cuda.get_device_properties(0).total_memory,
                         "packages": dict(sorted((dist.metadata["Name"], dist.version) for dist in distributions()))},
     }
+    if modern:
+        record.update(experiment="lm-kbc-2026-qwen35-qlora-v1", profile=profile, smoke=smoke,
+                      native_preflight=native_report,
+                      selection={"strategy": "first-per-relation-empty-multiple-longest-native-in-original-order" if smoke
+                                 else "all-training-records-in-original-order", "indices": indices, "records": len(examples),
+                                 "identities": [{key: row[key] for key in ("SubjectEntity", "Relation")} for row in examples]},
+                      checkpoint_selection="final epoch; no validation selection; no resume",
+                      optimizer_updates={"planned": config.epochs * math.ceil(len(examples) / config.gradient_accumulation_steps),
+                                         "micro_batches_per_epoch": len(examples),
+                                         "final_accumulation_micro_batches": len(examples) % config.gradient_accumulation_steps
+                                         or config.gradient_accumulation_steps,
+                                         "policy": "TF5.5 retains remainder and scales by actual accumulation/token count"})
     output.mkdir(parents=True, exist_ok=False)  # Atomic reservation before loading weights.
     metadata_path = output / "metadata.json"
     _write_metadata(metadata_path, record, initial=True)
@@ -271,11 +308,11 @@ def run_training(
             torch.backends.cudnn.deterministic = True
             torch.backends.cudnn.allow_tf32 = False
             torch.backends.cuda.matmul.allow_tf32 = False
-            tokenizer = tf.AutoTokenizer.from_pretrained(
+            tokenizer = native_tokenizer if modern else tf.AutoTokenizer.from_pretrained(
                 zero_shot.DEFAULT_MODEL, revision=zero_shot.DEFAULT_REVISION,
                 cache_dir=str(cache) if cache else None, trust_remote_code=False,
             )
-            features = fine_tuning_tokens.tokenize_training_data(examples, tokenizer, max_length=config.max_length)
+            features = native_features if modern else fine_tuning_tokens.tokenize_training_data(examples, tokenizer, max_length=config.max_length)
             # Preflight collator/pad token before downloading weights.
             fine_tuning_tokens.collate_batch(features[:1], tokenizer)
             if _sha256(train) != train_hash:
@@ -291,52 +328,72 @@ def run_training(
                 load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
                 bnb_4bit_compute_dtype=torch.bfloat16,
             )
-            model = tf.AutoModelForCausalLM.from_pretrained(
-                zero_shot.DEFAULT_MODEL, revision=zero_shot.DEFAULT_REVISION,
+            loader = tf.Qwen3_5ForConditionalGeneration if modern else tf.AutoModelForCausalLM
+            model = loader.from_pretrained(
+                model_id, revision=revision,
                 cache_dir=str(cache) if cache else None, quantization_config=quantization,
                 torch_dtype=torch.bfloat16, attn_implementation="eager", device_map={"": 0},
                 trust_remote_code=False, use_safetensors=True,
+                **({"local_files_only": True} if modern else {}),
             )
-            if model.config._commit_hash != zero_shot.DEFAULT_REVISION:
+            if model.config._commit_hash != revision:
                 raise TrainingError("Loaded base model revision differs from the pinned revision")
             if not getattr(model, "is_loaded_in_4bit", False):
                 raise TrainingError("Base model was not loaded in 4-bit mode")
-            if config.max_length > model.config.max_position_embeddings:
+            text = qlora_qwen35.text_config(model.config) if modern else model.config
+            if config.max_length > text.max_position_embeddings:
                 raise TrainingError("max_length exceeds the pinned model context window")
             model.config.use_cache = False
+            if modern:
+                text.use_cache = False
+                model.generation_config.use_cache = False
+                inventory = qlora_qwen35.module_inventory(model)
+                targets = qlora_qwen35.target_regex(inventory)
+                qlora_qwen35.validate_adapter_targets({"target_modules": targets, "bias": "none"})
+                record["lora_target_modules"] = inventory
+                record["loading_class"] = "Qwen3_5ForConditionalGeneration"
             model = peft.prepare_model_for_kbit_training(
                 model, use_gradient_checkpointing=config.gradient_checkpointing,
                 gradient_checkpointing_kwargs={"use_reentrant": False},
             )
             lora = peft.LoraConfig(
                 task_type=peft.TaskType.CAUSAL_LM, r=config.rank, lora_alpha=config.alpha,
-                lora_dropout=config.dropout, target_modules=list(TARGET_MODULES), bias="none",
-                inference_mode=False, revision=zero_shot.DEFAULT_REVISION,
+                lora_dropout=config.dropout, target_modules=targets if modern else list(TARGET_MODULES), bias="none",
+                inference_mode=False, revision=revision,
             )
             model = peft.get_peft_model(model, lora)
             trainable = [name for name, parameter in model.named_parameters() if parameter.requires_grad]
             if not trainable or any(".lora_" not in name for name in trainable):
                 raise TrainingError("Only LoRA adapter parameters may be trainable")
             record["trainable_parameters"], record["total_parameters"] = model.get_nb_trainable_parameters()
+            if modern:
+                record["trainable_names"] = qlora_qwen35.validate_trainable(model, inventory)
+                record["parameter_dtypes"] = qlora_qwen35.dtype_inventory(model)
+                before = {key: value.detach().cpu().clone()
+                          for key, value in peft.get_peft_model_state_dict(model).items()}
+                torch.cuda.reset_peak_memory_stats()
             args = tf.TrainingArguments(
-                output_dir=str(checkpoints), overwrite_output_dir=False,
+                output_dir=str(checkpoints),
                 num_train_epochs=config.epochs, max_steps=config.max_steps,
                 per_device_train_batch_size=config.micro_batch_size,
                 gradient_accumulation_steps=config.gradient_accumulation_steps,
                 learning_rate=config.learning_rate, optim=config.optimizer,
                 adam_beta1=0.9, adam_beta2=0.999, adam_epsilon=1e-8,
                 weight_decay=config.weight_decay, max_grad_norm=config.max_grad_norm,
-                lr_scheduler_type="linear", warmup_ratio=config.warmup_ratio,
+                lr_scheduler_type="linear",
                 bf16=True, fp16=False, tf32=False, full_determinism=True,
                 seed=config.seed, data_seed=config.seed,
                 gradient_checkpointing=config.gradient_checkpointing,
                 gradient_checkpointing_kwargs={"use_reentrant": False},
                 eval_strategy="no", do_eval=False, label_names=["labels"], label_smoothing_factor=0.0,
-                save_strategy="epoch", save_total_limit=None, save_safetensors=True,
+                save_strategy="epoch", save_total_limit=None,
                 logging_strategy="steps", logging_steps=1, logging_nan_inf_filter=False,
                 report_to=[], push_to_hub=False, remove_unused_columns=False,
                 dataloader_num_workers=0, dataloader_drop_last=False, dataloader_pin_memory=False,
-                group_by_length=False, auto_find_batch_size=False,
+                auto_find_batch_size=False,
+                **({"warmup_steps": config.warmup_ratio, "train_sampling_strategy": "sequential"} if modern else
+                   {"overwrite_output_dir": False, "warmup_ratio": config.warmup_ratio,
+                    "group_by_length": False, "save_safetensors": True}),
             )
 
             class OrderedTrainer(tf.Trainer):
@@ -347,6 +404,7 @@ def run_training(
             trainer = OrderedTrainer(
                 model=model, args=args, train_dataset=features, processing_class=tokenizer,
                 data_collator=partial(tensor_collator, tokenizer=tokenizer, torch=torch),
+                **({"callbacks": [qlora_qwen35.training_callback(tf, torch, record)]} if modern else {}),
             )
             record["training_arguments"] = args.to_dict()
             _write_metadata(metadata_path, record)
@@ -357,6 +415,14 @@ def run_training(
             if trainer.state.global_step < 1:
                 raise TrainingError("Trainer completed without an optimizer step")
             record["training_results"] = results
+            if modern:
+                record["optimizer_updates"]["actual"] = trainer.state.global_step
+                if (trainer.state.global_step != record["optimizer_updates"]["planned"]
+                        or record.get("verified_gradient_steps") != trainer.state.global_step
+                        or not math.isclose(trainer.state.epoch, config.epochs)):
+                    raise TrainingError("Optimizer/gradient step accounting differs from the planned complete run")
+                record["peak_gpu_allocated_bytes"] = torch.cuda.max_memory_allocated()
+                record["peak_gpu_reserved_bytes"] = torch.cuda.max_memory_reserved()
             pending, adapter = output / "adapter.incomplete", output / "adapter"
             pending.mkdir(exist_ok=False)
             model.save_pretrained(pending, safe_serialization=True, save_embedding_layers=False)
@@ -364,6 +430,11 @@ def run_training(
             if any(not (pending / name).is_file() or (pending / name).is_symlink() for name in expected):
                 raise TrainingError("Saved adapter is incomplete")
             record["adapter_sha256"] = {name: _sha256(pending / name) for name in expected}
+            if modern:
+                qlora_qwen35.verify_adapter_update_and_reload(model, peft, torch, before, pending)
+                record["adapter_updated_and_reloaded"] = True
+                record["peak_gpu_allocated_bytes"] = torch.cuda.max_memory_allocated()
+                record["peak_gpu_reserved_bytes"] = torch.cuda.max_memory_reserved()
             if adapter.exists() or adapter.is_symlink():
                 raise TrainingError("Refusing to overwrite adapter output")
             pending.rename(adapter)
@@ -386,7 +457,9 @@ def main(argv=None) -> int:
     parser.add_argument("--tmp-dir", type=Path, help="Library temporary-file root; default: system environment")
     parser.add_argument("--expected-train-sha256", help="Optional SHA256 pin for the complete train.jsonl file")
     parser.add_argument("--config", type=Path, help="JSON object with explicit TrainingConfig overrides")
-    parser.add_argument("--smoke", action="store_true", help="First 8 train records, 2 steps, accumulation 4, 1 epoch")
+    parser.add_argument("--smoke", action="store_true", help="Qwen 2.5: first 8 records/2 updates; Qwen 3.5: representative train-only cohort/1 epoch")
+    parser.add_argument("--profile", choices=("qwen25", "qwen35"), default="qwen25")
+    parser.add_argument("--preflight-only", action="store_true", help="Qwen 3.5: CPU-only full native tokenization; no weights")
     args = parser.parse_args(argv)
     try:
         if args.smoke and args.config:
@@ -394,10 +467,37 @@ def main(argv=None) -> int:
         values = json.loads(args.config.read_text(encoding="utf-8")) if args.config else {}
         if not isinstance(values, dict):
             raise TrainingError("Configuration must be a JSON object")
-        config = TrainingConfig.smoke() if args.smoke else TrainingConfig(**values)
+        if args.profile == "qwen35":
+            if args.config:
+                raise TrainingError("Qwen 3.5 has one predefined configuration; --config is unsupported")
+            if args.preflight_only:
+                if args.smoke:
+                    raise TrainingError("Preflight always measures the entire training split")
+                if args.expected_train_sha256 and args.expected_train_sha256 != qlora_qwen35.TRAIN_SHA256:
+                    raise TrainingError("Qwen 3.5 expected training hash differs from frozen production hash")
+                output, _, cache, _ = _paths(args.data_dir, args.output_dir, args.checkpoint_dir, args.cache_dir, args.tmp_dir)
+                examples = qlora_qwen35.prepared_dataset(args.data_dir)
+                tokenizer = qlora_qwen35.load_tokenizer(cache)
+                report, _ = qlora_qwen35.preflight(examples, tokenizer)
+                train_hash = _sha256(args.data_dir / "train.jsonl")
+                if train_hash != qlora_qwen35.TRAIN_SHA256:
+                    raise TrainingError("Training file changed during native preflight")
+                report.update(dataset_sha256=train_hash, source=_source_provenance())
+                output.mkdir(parents=True, exist_ok=False)
+                _write_metadata(output / "preflight.json", report, initial=True)
+                if report["status"] != "complete":
+                    raise TrainingError("Native preflight failed; see preflight.json; training is blocked")
+                print(f"Completed native CPU preflight: {output / 'preflight.json'}")
+                return 0
+            config = TrainingConfig(max_length=4096, epochs=1.0, gradient_accumulation_steps=4) if args.smoke else TrainingConfig(max_length=4096)
+        else:
+            if args.preflight_only:
+                raise TrainingError("--preflight-only requires --profile qwen35")
+            config = TrainingConfig.smoke() if args.smoke else TrainingConfig(**values)
         run_training(args.data_dir, args.output_dir, config=config, cache_dir=args.cache_dir,
                      checkpoint_dir=args.checkpoint_dir, tmp_dir=args.tmp_dir,
-                     expected_train_sha256=args.expected_train_sha256)
+                     expected_train_sha256=args.expected_train_sha256,
+                     **({"profile": "qwen35", "smoke": args.smoke} if args.profile == "qwen35" else {}))
     except (DatasetError, TrainingError, OSError, RuntimeError, TypeError, json.JSONDecodeError) as error:
         parser.error(str(error))
     print(f"Completed adapter: {args.output_dir / 'adapter'}")

@@ -26,7 +26,7 @@ def _token_lists(encoded: object, location: str) -> tuple[list[int], list[int]]:
 
 
 def tokenize_training_data(
-    examples: Sequence[dict], tokenizer, *, max_length: int,
+    examples: Sequence[dict], tokenizer, *, max_length: int, chat_template_kwargs: dict | None = None,
 ) -> list[dict[str, list[int]]]:
     """Tokenize prepare_training_data() output in order, without partial returns.
 
@@ -38,6 +38,12 @@ def tokenize_training_data(
     """
     if type(max_length) is not int or max_length < 1:
         raise DatasetError("max_length must be an explicit positive integer")
+    if chat_template_kwargs is not None and (
+        not isinstance(chat_template_kwargs, dict)
+        or set(chat_template_kwargs) - {"enable_thinking"}
+        or any(type(value) is not bool for value in chat_template_kwargs.values())
+    ):
+        raise DatasetError("Only boolean enable_thinking may override the training chat template")
     if not isinstance(examples, Sequence) or isinstance(examples, (str, bytes)) or not examples:
         raise DatasetError("Training examples must be a nonempty sequence")
     result = []
@@ -69,6 +75,7 @@ def tokenize_training_data(
             "tokenize": True, "truncation": False, "padding": False, "return_dict": True,
             "tokenizer_kwargs": {"return_attention_mask": True},
         }
+        kwargs.update(chat_template_kwargs or {})
         try:
             full = tokenizer.apply_chat_template(messages, add_generation_prompt=False, **kwargs)
             prefix = tokenizer.apply_chat_template(messages[:2], add_generation_prompt=True, **kwargs)

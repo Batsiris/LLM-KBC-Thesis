@@ -5,13 +5,14 @@ import hashlib
 import json
 import os
 import platform
+import time
 import warnings
 from collections.abc import Sequence
 from importlib.metadata import version
 from itertools import islice
 from pathlib import Path
 
-from . import zero_shot
+from . import zero_shot, qlora_qwen35
 from .dataset_inspector import DatasetError
 from .prediction_io import validate_prediction
 
@@ -21,7 +22,7 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _read_adapter(adapter_dir: Path) -> dict:
+def _read_adapter(adapter_dir: Path, *, profile="qwen25") -> dict:
     """Validate local artifacts and explicit compatibility without loading a GPU."""
     config_path, weights = adapter_dir / "adapter_config.json", adapter_dir / "adapter_model.safetensors"
     for path in (config_path, weights):
@@ -33,17 +34,22 @@ def _read_adapter(adapter_dir: Path) -> dict:
         raise zero_shot.InferenceError(f"Invalid adapter configuration: {config_path}: {error}") from error
     if not isinstance(config, dict):
         raise zero_shot.InferenceError("Adapter configuration must be a JSON object")
+    if profile not in ("qwen25", "qwen35"):
+        raise zero_shot.InferenceError("Unsupported adapter profile")
+    modern = profile == "qwen35"
     required = {
-        "base_model_name_or_path": zero_shot.DEFAULT_MODEL,
-        "revision": zero_shot.DEFAULT_REVISION, "peft_type": "LORA", "task_type": "CAUSAL_LM",
+        "base_model_name_or_path": qlora_qwen35.MODEL if modern else zero_shot.DEFAULT_MODEL,
+        "revision": qlora_qwen35.REVISION if modern else zero_shot.DEFAULT_REVISION, "peft_type": "LORA", "task_type": "CAUSAL_LM",
     }
     for key, expected in required.items():
         if config.get(key) != expected:
             raise zero_shot.InferenceError(f"Incompatible adapter {key}: expected {expected!r}, found {config.get(key)!r}")
+    if modern:
+        qlora_qwen35.validate_adapter_targets(config)
     return {
         "path": str(adapter_dir), "weights_sha256": _sha256(weights),
         "config_sha256": _sha256(config_path), "config": config,
-        "merged": False, "dtype": "float16", "autocast_adapter_dtype": False,
+        "merged": False, "dtype": "bfloat16" if modern else "float16", "autocast_adapter_dtype": False,
     }
 
 
@@ -155,9 +161,93 @@ def _load_generator(adapter_dir: Path, cache_dir: Path | None, max_new_tokens: i
     }
 
 
+def _load_qwen35_generator(adapter_dir, cache_dir, max_new_tokens, messages):
+    """Fresh unquantized BF16 base and unmerged BF16 adapter; archived EOS/pad retained."""
+    from . import benchmark
+    from .qlora_train import _load_runtime
+    runtime = _load_runtime("qwen35")
+    torch, tf, peft = runtime.torch, runtime.transformers, runtime.peft
+    config = benchmark.RunConfig(model=qlora_qwen35.MODEL, revision=qlora_qwen35.REVISION,
+                                 shots=0, dtype="bfloat16", context_limit=4096, thinking="disabled")
+    prompts = [{"SubjectEntity": str(index), "Relation": "preflight", "messages": chat}
+               for index, chat in enumerate(messages)]
+    tokenizer, preflight = benchmark._tokenizer_preflight(config, prompts, cache_dir, local_files_only=True)
+    if tokenizer.pad_token_id != qlora_qwen35.EOS_ID:
+        raise zero_shot.InferenceError("Qwen 3.5 native padding differs from archived 248044")
+    torch.manual_seed(0)
+    torch.use_deterministic_algorithms(True)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.cuda.reset_peak_memory_stats()
+    base = tf.Qwen3_5ForConditionalGeneration.from_pretrained(
+        qlora_qwen35.MODEL, revision=qlora_qwen35.REVISION, cache_dir=cache_dir,
+        local_files_only=True, trust_remote_code=False, use_safetensors=True,
+        torch_dtype=torch.bfloat16, attn_implementation="eager", device_map={"": 0},
+    )
+    qlora_qwen35.text_config(base.config)
+    if getattr(base, "is_loaded_in_4bit", False) or getattr(base, "is_loaded_in_8bit", False):
+        raise zero_shot.InferenceError("Qwen 3.5 primary inference requires an unquantized BF16 base")
+    if base.generation_config.eos_token_id != qlora_qwen35.EOS_ID:
+        raise zero_shot.InferenceError("Qwen 3.5 generation EOS differs from archived 248044")
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="Found missing adapter keys", category=UserWarning)
+            model = peft.PeftModel.from_pretrained(base, str(adapter_dir), is_trainable=False,
+                autocast_adapter_dtype=False, local_files_only=True, ignore_mismatched_sizes=False)
+    except UserWarning as error:
+        raise zero_shot.InferenceError(f"Incomplete adapter weights: {error}") from error
+    # Preserve native base parameter/buffer dtypes (including rotary buffers).
+    # Only the newly attached adapter is converted from its saved training dtype.
+    adapters = [parameter for name, parameter in model.named_parameters() if ".lora_" in name]
+    if not adapters:
+        raise zero_shot.InferenceError("No LoRA adapter parameters were attached")
+    for parameter in adapters:
+        parameter.data = parameter.data.to(dtype=torch.bfloat16)
+    model.requires_grad_(False)
+    model.eval()
+    generation = tf.GenerationConfig(do_sample=False, num_beams=1, num_return_sequences=1,
+        max_new_tokens=max_new_tokens, use_cache=True, eos_token_id=qlora_qwen35.EOS_ID,
+        pad_token_id=qlora_qwen35.EOS_ID)
+    info = {
+        "model_id": qlora_qwen35.MODEL, "requested_revision": qlora_qwen35.REVISION,
+        "resolved_revision": base.config._commit_hash, "profile": "qwen35", "dtype": "bfloat16",
+        "quantization": "none", "seed": 0, "batch_size": 1, "attention_implementation": "eager",
+        "generation": generation.to_dict(), "tokenizer_preflight": preflight,
+        "parameter_dtypes": qlora_qwen35.dtype_inventory(model), "deterministic_algorithms": True,
+        "gpu": torch.cuda.get_device_name(0), "cuda": torch.version.cuda,
+        "versions": {name: version(name) for name in (*qlora_qwen35.VERSIONS, "tokenizers", "safetensors", "huggingface-hub")},
+        "profile_source_sha256": _sha256(Path(qlora_qwen35.__file__)),
+        "benchmark_source_sha256": _sha256(Path(benchmark.__file__)),
+    }
+    started = time.perf_counter()
+
+    def generate(chat):
+        key = benchmark._chat_hash(chat)
+        if key not in preflight["prompt_token_hashes"]:
+            raise zero_shot.InferenceError("Messages differ from native preflight")
+        batch = tokenizer.apply_chat_template(chat, tokenize=True, truncation=False, add_generation_prompt=True,
+            enable_thinking=False, return_tensors="pt", return_dict=True).to(model.device)
+        tokens = batch["input_ids"][0].tolist()
+        actual = hashlib.sha256(json.dumps(tokens).encode("utf-8")).hexdigest()
+        if actual != preflight["prompt_token_hashes"][key] or len(tokens) + max_new_tokens > 4096:
+            raise zero_shot.InferenceError("Native prompt tokens changed or exceed context limit")
+        with torch.inference_mode():
+            output = model.generate(**batch, generation_config=generation)
+        torch.cuda.synchronize()
+        info["peak_gpu_allocated_bytes"] = torch.cuda.max_memory_allocated()
+        info["peak_gpu_reserved_bytes"] = torch.cuda.max_memory_reserved()
+        info["generation_elapsed_seconds"] = time.perf_counter() - started
+        return tokenizer.decode(output[0, len(tokens):], skip_special_tokens=True)
+
+    return generate, info
+
+
 def run_inference(
     dataset: Path, output: Path, *, adapter_dir: Path, cache_dir: Path | None = None,
     max_examples: int | None = None, max_new_tokens: int = 512,
+    profile: str = "qwen25",
 ) -> dict:
     """Use unchanged zero-shot prompts and the shared audited inference runner."""
     if type(max_new_tokens) is not int or max_new_tokens < 1 or (
@@ -171,12 +261,21 @@ def run_inference(
             raise zero_shot.InferenceError(f"Refusing to overwrite existing file: {path}")
     if output.resolve().is_relative_to(adapter_dir) or (cache_dir and cache_dir.is_relative_to(adapter_dir)):
         raise zero_shot.InferenceError("Output and model cache must be outside the adapter directory")
-    adapter = _read_adapter(adapter_dir)
+    if profile not in ("qwen25", "qwen35") or (profile == "qwen35" and max_new_tokens != 512):
+        raise zero_shot.InferenceError("Qwen 3.5 requires its fixed 512-token matched inference profile")
+    profile_kwargs = {"profile": "qwen35"} if profile == "qwen35" else {}
+    adapter = _read_adapter(adapter_dir, **profile_kwargs)
     dataset_hash = _sha256(dataset)
     inputs = _load_inputs(dataset, max_examples)
+    if profile == "qwen35":
+        if max_examples is None and (len(inputs) != 475 or dataset_hash != "ba86b53ac38eb4b23b80391b291e5987ff4bbfe79827596fc09751b1bb0ce2be"):
+            raise zero_shot.InferenceError("Primary Qwen 3.5 evaluation requires the frozen 475-query validation split")
+        if any(relation not in zero_shot.QUESTIONS for _, relation in inputs):
+            raise zero_shot.InferenceError("Unsupported inference relation")
     messages = [zero_shot.build_messages(subject, relation) for subject, relation in inputs]
-    generate, runtime = _load_generator(adapter_dir, cache_dir, max_new_tokens)
-    if _read_adapter(adapter_dir) != adapter or _sha256(dataset) != dataset_hash:
+    generate, runtime = (_load_qwen35_generator(adapter_dir, cache_dir, max_new_tokens, messages) if profile == "qwen35"
+                         else _load_generator(adapter_dir, cache_dir, max_new_tokens))
+    if _read_adapter(adapter_dir, **profile_kwargs) != adapter or _sha256(dataset) != dataset_hash:
         raise zero_shot.InferenceError("Adapter or dataset files changed during model loading")
     metadata = {
         **runtime, "experiment": "lm-kbc-2026-qlora-inference-v1", "adapter": adapter,
@@ -193,6 +292,11 @@ def run_inference(
         "processed_records": 0, "valid_records": 0, "parse_failures": 0, "format_validity_rate": None,
         "numeric_normalized_responses": 0, "parse_failure_policy": "parse-failure-as-abstention-v1",
     }
+    if profile == "qwen35":
+        from .qlora_train import _source_provenance
+        metadata["experiment"] = "lm-kbc-2026-qwen35-qlora-inference-v1"
+        metadata["runtime"] = runtime  # Share peak counters updated after each generation.
+        metadata["source"] = _source_provenance()
     return zero_shot._run_prepared(inputs, messages, generate, metadata, output)
 
 
@@ -204,10 +308,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--max-examples", type=int)
     parser.add_argument("--max-new-tokens", type=int, default=512)
+    parser.add_argument("--profile", choices=("qwen25", "qwen35"), default="qwen25")
     args = parser.parse_args(argv)
     try:
         run_inference(args.dataset, args.output, adapter_dir=args.adapter_dir, cache_dir=args.cache_dir,
-                      max_examples=args.max_examples, max_new_tokens=args.max_new_tokens)
+                      max_examples=args.max_examples, max_new_tokens=args.max_new_tokens,
+                      **({"profile": "qwen35"} if args.profile == "qwen35" else {}))
     except (DatasetError, zero_shot.InferenceError, OSError, RuntimeError) as error:
         parser.error(str(error))
     print(f"Predictions: {args.output}")

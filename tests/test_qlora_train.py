@@ -413,7 +413,7 @@ def test_source_provenance_includes_dirty_state_and_all_training_sources(monkeyp
     monkeypatch.setattr(train.subprocess, "run", git)
     record = train._source_provenance()
     assert record["commit"] == "c" * 40 and record["working_tree_dirty"]
-    assert len(record["files_sha256"]) == 8
+    assert len(record["files_sha256"]) == 9  # Includes the opt-in Qwen 3.5 profile helper.
     assert all(len(digest) == 64 for digest in record["files_sha256"].values())
 
 
